@@ -116,6 +116,76 @@ def set_seed(seed: int):
     torch.cuda.manual_seed_all(seed)
 
 
+ROI_TELEMETRY_FIELDS = (
+    "image_references",
+    "filename_matches",
+    "boxes_seen",
+    "valid_crops",
+    "invalid_crops",
+)
+
+
+def zero_roi_telemetry() -> dict:
+    """Return a stable empty ROI telemetry payload."""
+    return {field: 0 for field in ROI_TELEMETRY_FIELDS}
+
+
+def get_dataset_roi_coverage(dataloader: DataLoader) -> dict:
+    """Read optional dataset ROI coverage without breaking legacy mocked loaders."""
+    dataset = getattr(dataloader, "dataset", None)
+    get_coverage = getattr(dataset, "get_roi_coverage", None)
+    if not callable(get_coverage):
+        return zero_roi_telemetry()
+    return get_coverage()
+
+
+def merge_roi_telemetry(dataset_telemetry: dict, crop_telemetry: dict) -> dict:
+    """Combine dataset/crop counters and derive coverage rates safely."""
+    dataset_telemetry = dataset_telemetry or {}
+    crop_telemetry = crop_telemetry or {}
+    fields = {
+        "image_references",
+        "filename_matches",
+        "boxes_seen",
+        "valid_crops",
+        "invalid_crops",
+    }
+    fields.update(
+        key for telemetry in (dataset_telemetry, crop_telemetry)
+        for key, value in telemetry.items()
+        if isinstance(value, int) and not isinstance(value, bool)
+    )
+    merged = {
+        field: int(dataset_telemetry.get(field, 0)) + int(crop_telemetry.get(field, 0))
+        for field in fields
+    }
+    merged["filename_match_rate"] = (
+        merged["filename_matches"] / merged["image_references"]
+        if merged["image_references"] else 0.0
+    )
+    merged["valid_crop_rate"] = (
+        merged["valid_crops"] / merged["boxes_seen"]
+        if merged["boxes_seen"] else 0.0
+    )
+    return merged
+
+
+def build_result_metadata(loss_config, roi_coverage) -> dict:
+    """Build the common serializable metadata payload for result files."""
+    return {"loss_config": loss_config, "roi_coverage": roi_coverage}
+
+
+def print_roi_coverage(split_name: str, coverage: dict):
+    """Print concise split-level ROI coverage telemetry."""
+    print(
+        f"{split_name} ROI coverage: "
+        f"matches={coverage['filename_matches']}/{coverage['image_references']} "
+        f"({coverage['filename_match_rate']:.1%}), "
+        f"crops={coverage['valid_crops']}/{coverage['boxes_seen']} "
+        f"({coverage['valid_crop_rate']:.1%})"
+    )
+
+
 def load_tokenizer():
     """Load tokenizer."""
     tokenizer = AutoTokenizer.from_pretrained(LLM_NAME, trust_remote_code=True)
@@ -165,6 +235,8 @@ def train_epoch(
 ) -> float:
     """Train for one epoch. Returns average loss."""
     model.train()
+    model.reset_roi_telemetry()
+    dataset_telemetry = get_dataset_roi_coverage(dataloader)
     total_loss = 0.0
     num_batches = 0
     optimizer.zero_grad()
@@ -219,6 +291,9 @@ def train_epoch(
         scaler.update()
         optimizer.zero_grad()
 
+    model.last_roi_coverage = merge_roi_telemetry(
+        dataset_telemetry, model.get_roi_crop_telemetry()
+    )
     return total_loss / max(num_batches, 1)
 
 
@@ -228,11 +303,10 @@ def eval_epoch(
     tokenizer,
     device: torch.device,
 ) -> dict:
-    """
-    Evaluate model on dev/test set.
-    Returns dict with metrics overall and per-aspect.
-    """
+    """Evaluate the model on a dev/test set with overall and per-aspect metrics."""
     model.eval()
+    model.reset_roi_telemetry()
+    dataset_telemetry = get_dataset_roi_coverage(dataloader)
     aspect_preds = {i: [] for i in range(NUM_ASPECTS)}
     aspect_labels_acc = {i: [] for i in range(NUM_ASPECTS)}
     total_loss = 0.0
@@ -327,6 +401,9 @@ def eval_epoch(
         "overall_recall": overall_recall,
         "overall_accuracy": overall_accuracy,
         "per_aspect": per_aspect,
+        "roi_coverage": merge_roi_telemetry(
+            dataset_telemetry, model.get_roi_crop_telemetry()
+        ),
     }
 
 
@@ -344,6 +421,8 @@ def test_epoch(
     Returns dict with metrics + list of per-sample predictions.
     """
     model.eval()
+    model.reset_roi_telemetry()
+    dataset_telemetry = get_dataset_roi_coverage(dataloader)
     aspect_preds = {i: [] for i in range(NUM_ASPECTS)}
     aspect_labels_acc = {i: [] for i in range(NUM_ASPECTS)}
     total_loss = 0.0
@@ -474,6 +553,9 @@ def test_epoch(
         "overall_accuracy": overall_accuracy,
         "per_aspect": per_aspect,
         "per_sample_predictions": all_sample_preds,
+        "roi_coverage": merge_roi_telemetry(
+            dataset_telemetry, model.get_roi_crop_telemetry()
+        ),
     }
 
 
@@ -522,7 +604,7 @@ def save_checkpoint(
 
 def load_model_weights(model: MultimodalACSAModel, ckpt_path: str, device: str = "cuda"):
     """
-    Load full model weights từ safetensors — single model checkpoint.
+    Load full model weights from safetensors for a single-model checkpoint.
     Tries best_model.safetensors first, then falls back to ckpt_path.
     """
     from safetensors import safe_open
@@ -674,6 +756,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
             device=device,
         )
         print(f"Train Loss: {train_loss:.4f}")
+        print_roi_coverage("Train", model.last_roi_coverage)
 
         eval_results = eval_epoch(
             model=model,
@@ -686,6 +769,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
               f"Precision: {eval_results['overall_precision']:.4f}  "
               f"Recall: {eval_results['overall_recall']:.4f}  "
               f"Accuracy: {eval_results['overall_accuracy']:.4f}")
+        print_roi_coverage("Dev", eval_results["roi_coverage"])
         print("Per-aspect metrics (F1 / Precision / Recall / Acc):")
         for aspect_name, metrics in eval_results["per_aspect"].items():
             print(f"  {aspect_name}: F1={metrics['f1_macro']:.4f}  "
@@ -735,6 +819,8 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
             "dev_precision": eval_results["overall_precision"],
             "dev_recall": eval_results["overall_recall"],
             "dev_accuracy": eval_results["overall_accuracy"],
+            "train_roi_coverage": model.last_roi_coverage,
+            "dev_roi_coverage": eval_results["roi_coverage"],
             "per_aspect": eval_results["per_aspect"],
         }
         all_epoch_results.append(epoch_record)
@@ -745,6 +831,12 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     train_result = {
         "best_f1": best_f1,
         "epochs": all_epoch_results,
+        "train_roi_coverage": (
+            all_epoch_results[-1]["train_roi_coverage"] if all_epoch_results else zero_roi_telemetry()
+        ),
+        "dev_roi_coverage": (
+            all_epoch_results[-1]["dev_roi_coverage"] if all_epoch_results else zero_roi_telemetry()
+        ),
     }
     train_result_path = output_dir / "train_result.json"
     with open(train_result_path, "w", encoding="utf-8") as f:
@@ -764,6 +856,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
         "dev_precision": best_eval_results["overall_precision"],
         "dev_recall": best_eval_results["overall_recall"],
         "dev_accuracy": best_eval_results["overall_accuracy"],
+        "roi_coverage": best_eval_results["roi_coverage"],
         "per_aspect": best_eval_results["per_aspect"],
     }
     dev_result_path = output_dir / "dev_result.json"
@@ -795,6 +888,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
           f"Precision: {test_results['overall_precision']:.4f}  "
           f"Recall: {test_results['overall_recall']:.4f}  "
           f"Accuracy: {test_results['overall_accuracy']:.4f}")
+    print_roi_coverage("Test", test_results["roi_coverage"])
     print("Per-aspect metrics (F1 / Precision / Recall / Acc):")
     for aspect_name, metrics in test_results["per_aspect"].items():
         print(f"  {aspect_name}: F1={metrics['f1_macro']:.4f}  "
@@ -874,6 +968,7 @@ def main():
               f"Precision: {test_results['overall_precision']:.4f}  "
               f"Recall: {test_results['overall_recall']:.4f}  "
               f"Accuracy: {test_results['overall_accuracy']:.4f}")
+        print_roi_coverage("Test", test_results["roi_coverage"])
         print("Per-aspect metrics (F1 / Precision / Recall / Acc):")
         for aspect_name, metrics in test_results["per_aspect"].items():
             print(f"  {aspect_name}: F1={metrics['f1_macro']:.4f}  "

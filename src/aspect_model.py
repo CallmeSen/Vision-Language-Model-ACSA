@@ -364,6 +364,12 @@ class MultimodalACSAModel(nn.Module):
                 raw_images=raw_images,
             )["logits"]
 
+    def get_roi_crop_telemetry(self):
+        return self.siglip.get_roi_telemetry()
+
+    def reset_roi_telemetry(self):
+        self.siglip.reset_roi_telemetry()
+
     def get_trainable_params(self) -> dict:
         total = sum(p.numel() for p in self.parameters() if p.requires_grad)
         lora_params = sum(

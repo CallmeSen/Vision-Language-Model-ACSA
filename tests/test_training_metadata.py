@@ -1,0 +1,70 @@
+"""Unit tests for pure ROI telemetry helpers without importing training dependencies."""
+
+import ast
+from pathlib import Path
+import unittest
+
+
+TRAINING_PATH = Path(__file__).resolve().parents[1] / "training.py"
+
+
+def load_training_helpers(*names):
+    """Compile selected pure functions from training.py without HF imports."""
+    tree = ast.parse(TRAINING_PATH.read_text(encoding="utf-8"), filename=str(TRAINING_PATH))
+    selected = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    namespace = {}
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(TRAINING_PATH), "exec"), namespace)
+    return [namespace[name] for name in names]
+
+
+class RoiTelemetryHelperTests(unittest.TestCase):
+    def setUp(self):
+        self.merge_roi_telemetry, self.build_result_metadata = load_training_helpers(
+            "merge_roi_telemetry", "build_result_metadata"
+        )
+
+    def test_merge_roi_telemetry_combines_counters_and_calculates_rates(self):
+        merged = self.merge_roi_telemetry(
+            {"image_references": 8, "filename_matches": 6, "boxes_seen": 10},
+            {"valid_crops": 7, "invalid_crops": 3},
+        )
+
+        self.assertEqual(
+            merged,
+            {
+                "image_references": 8,
+                "filename_matches": 6,
+                "boxes_seen": 10,
+                "valid_crops": 7,
+                "invalid_crops": 3,
+                "filename_match_rate": 0.75,
+                "valid_crop_rate": 0.7,
+            },
+        )
+
+    def test_merge_roi_telemetry_uses_zero_rates_for_zero_denominators(self):
+        merged = self.merge_roi_telemetry({}, {})
+
+        self.assertEqual(merged["image_references"], 0)
+        self.assertEqual(merged["filename_matches"], 0)
+        self.assertEqual(merged["boxes_seen"], 0)
+        self.assertEqual(merged["valid_crops"], 0)
+        self.assertEqual(merged["filename_match_rate"], 0.0)
+        self.assertEqual(merged["valid_crop_rate"], 0.0)
+
+    def test_build_result_metadata_has_exact_schema(self):
+        loss_config = {"name": "focal", "gamma": 2.0}
+        roi_coverage = {"boxes_seen": 4, "valid_crop_rate": 1.0}
+
+        metadata = self.build_result_metadata(loss_config, roi_coverage)
+
+        self.assertEqual(set(metadata), {"loss_config", "roi_coverage"})
+        self.assertIs(metadata["loss_config"], loss_config)
+        self.assertIs(metadata["roi_coverage"], roi_coverage)
+
+
+if __name__ == "__main__":
+    unittest.main()
