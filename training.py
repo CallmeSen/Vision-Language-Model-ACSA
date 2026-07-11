@@ -21,7 +21,9 @@ from src.config import (
     LR_LORA, LR_OTHER, WEIGHT_DECAY, WARMUP_RATIO,
     DATA_DIR, OUTPUT_DIR,
     MAX_TEXT_LEN,
+    LOSS_TYPE, FOCAL_GAMMA, FOCAL_ALPHA, AUX_LOSS_WEIGHT,
 )
+from src.losses import compute_auto_alpha, validate_alpha
 from src.aspect_model import MultimodalACSAModel
 from src.data import MultimodalSentimentDataset, collate_fn
 
@@ -64,7 +66,47 @@ def parse_args():
     parser.add_argument("--no_lora", dest="use_lora", action="store_false")
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint to resume from")
     parser.add_argument("--test_only", action="store_true", help="Skip training and only run test evaluation")
+    parser.add_argument("--loss_type", choices=["ce", "focal"], default=LOSS_TYPE)
+    parser.add_argument("--focal_gamma", type=float, default=FOCAL_GAMMA)
+    parser.add_argument("--focal_alpha", type=str, default=FOCAL_ALPHA)
+    parser.add_argument("--aux_loss_weight", type=float, default=AUX_LOSS_WEIGHT)
+    parser.add_argument("--allow_legacy_resume", action="store_true")
     return parser.parse_args()
+
+
+def count_expanded_sentiment_targets(aspect_labels):
+    """Count sentiment labels after expanding sparse labels across all aspect slots."""
+    class_counts = [0, 0, 0, 0]
+    for labels in aspect_labels:
+        for aspect_idx in range(NUM_ASPECTS):
+            class_counts[labels.get(aspect_idx, 0)] += 1
+    return class_counts
+
+
+def resolve_loss_config(dataset, args):
+    """Resolve and validate the training loss configuration from the train split."""
+    if args.focal_gamma < 0:
+        raise ValueError("focal_gamma must be non-negative")
+    if args.aux_loss_weight < 0:
+        raise ValueError("aux_loss_weight must be non-negative")
+
+    class_counts = count_expanded_sentiment_targets(
+        dataset._get_aspect_label(sample) for sample in dataset.samples
+    )
+    if args.focal_alpha == "auto":
+        alpha = compute_auto_alpha(class_counts)
+    elif args.focal_alpha == "none":
+        alpha = None
+    else:
+        alpha = validate_alpha([float(value) for value in args.focal_alpha.split(",")])
+
+    return {
+        "type": args.loss_type,
+        "gamma": args.focal_gamma,
+        "alpha": alpha,
+        "class_counts": class_counts,
+        "aux_loss_weight": args.aux_loss_weight,
+    }
 
 
 def set_seed(seed: int):
@@ -557,6 +599,8 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
         data_dir=args.data_dir,
     )
 
+    loss_config = resolve_loss_config(train_dataset, args)
+
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
@@ -580,7 +624,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     )
 
     print("Initializing model (downloading base models if needed)...")
-    model = MultimodalACSAModel(use_lora=args.use_lora)
+    model = MultimodalACSAModel(use_lora=args.use_lora, loss_config=loss_config)
     model.to(device)
 
     params = model.get_trainable_params()
@@ -733,7 +777,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     print("=" * 60)
 
     # Reload model with best weights
-    model = MultimodalACSAModel(use_lora=args.use_lora)
+    model = MultimodalACSAModel(use_lora=args.use_lora, loss_config=loss_config)
     model.to(device)
     best_ckpt = str(output_dir / "best_checkpoint.pt")
     load_model_weights(model, best_ckpt, device=str(device))
@@ -791,7 +835,17 @@ def main():
         print("TEST ONLY MODE — skipping training")
         print("=" * 60)
 
-        model = MultimodalACSAModel(use_lora=args.use_lora)
+        train_dataset = MultimodalSentimentDataset(
+            split="train",
+            data_dir=args.data_dir,
+        )
+        loss_config = resolve_loss_config(train_dataset, args)
+        test_dataset = MultimodalSentimentDataset(
+            split="test",
+            data_dir=args.data_dir,
+        )
+
+        model = MultimodalACSAModel(use_lora=args.use_lora, loss_config=loss_config)
         model.to(device)
 
         best_ckpt = str(output_dir / "best_checkpoint.pt")
@@ -800,11 +854,6 @@ def main():
             return
         load_model_weights(model, best_ckpt, device=str(device))
         print(f"Loaded best checkpoint from {best_ckpt}")
-
-        test_dataset = MultimodalSentimentDataset(
-            split="test",
-            data_dir=args.data_dir,
-        )
         test_loader = DataLoader(
             test_dataset,
             batch_size=args.batch_size,

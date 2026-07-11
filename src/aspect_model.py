@@ -23,7 +23,9 @@ from src.config import (
     MAX_PATCH_TOKENS_PER_IMAGE,
     MAX_ROI_TOKENS_PER_IMAGE,
     PATCH_RETRIEVER_HEADS,
+    LOSS_TYPE, FOCAL_GAMMA, FOCAL_ALPHA, AUX_LOSS_WEIGHT,
 )
+from src.losses import focal_cross_entropy
 from src.vit_encoder import SigLIPEncoder
 from src.projector_layer import MLPProjector, RoIProjector
 from src.attention import (
@@ -80,6 +82,7 @@ class MultimodalACSAModel(nn.Module):
         use_lora: bool = True,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         dtype: torch.dtype = torch.bfloat16,
+        loss_config: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
         self.llm_name = llm_name
@@ -88,6 +91,13 @@ class MultimodalACSAModel(nn.Module):
         self.device = device
         self.dtype = dtype
         self.num_aspects = NUM_ASPECTS
+        default_loss_config = {
+            "type": LOSS_TYPE,
+            "gamma": FOCAL_GAMMA,
+            "alpha": FOCAL_ALPHA,
+            "aux_loss_weight": AUX_LOSS_WEIGHT,
+        }
+        self.loss_config = {**default_loss_config, **(loss_config or {})}
 
         # ── Frozen LLM backbone ────────────────────────────────────────────────
         self.llm = AutoModel.from_pretrained(
@@ -302,10 +312,17 @@ class MultimodalACSAModel(nn.Module):
         presence_logits = torch.stack(all_presence_logits, dim=1)  # [B, 6]
 
         # ── Loss ─────────────────────────────────────────────────────────────
-        loss = F.cross_entropy(
-            logits.reshape(B * self.num_aspects, -1),
-            targets.reshape(-1),
-        )
+        flattened_logits = logits.reshape(B * self.num_aspects, -1)
+        flattened_targets = targets.reshape(-1)
+        if self.loss_config["type"] == "focal":
+            classification_loss = focal_cross_entropy(
+                flattened_logits,
+                flattened_targets,
+                gamma=self.loss_config["gamma"],
+                alpha=self.loss_config["alpha"],
+            )
+        else:
+            classification_loss = F.cross_entropy(flattened_logits, flattened_targets)
 
         # Auxiliary presence loss: presence = 1 if class != Irrelative (0)
         presence_labels = (targets > 0).float()  # [B, 6]
@@ -314,13 +331,14 @@ class MultimodalACSAModel(nn.Module):
             presence_labels.reshape(-1),
         )
 
-        total_loss = loss + 0.1 * aux_loss
+        total_loss = classification_loss + self.loss_config["aux_loss_weight"] * aux_loss
 
         return {
-            "logits": logits.reshape(B * self.num_aspects, -1),
-            "targets": targets.reshape(-1),
+            "logits": flattened_logits,
+            "targets": flattened_targets,
             "loss": total_loss,
-            "ce_loss": loss,
+            "classification_loss": classification_loss,
+            "ce_loss": classification_loss,
             "aux_loss": aux_loss,
         }
 
