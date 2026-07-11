@@ -7,6 +7,7 @@ import pytest
 
 
 TRAINING_PATH = Path(__file__).resolve().parents[1] / "training.py"
+ASPECT_MODEL_PATH = Path(__file__).resolve().parents[1] / "src" / "aspect_model.py"
 
 
 def load_loss_helpers():
@@ -68,3 +69,29 @@ def test_resolve_loss_config_validates_custom_alpha():
 
     with pytest.raises(ValueError, match="expected 4 weights"):
         helpers["resolve_loss_config"](DatasetStub(), args)
+
+
+def test_model_default_loss_config_is_ce_safe_without_initializing_backbones():
+    module = ast.parse(ASPECT_MODEL_PATH.read_text(encoding="utf-8"))
+    model = next(
+        node for node in module.body
+        if isinstance(node, ast.ClassDef) and node.name == "MultimodalACSAModel"
+    )
+    initializer = next(
+        node for node in model.body
+        if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+    )
+    default_config = next(
+        node.value for node in initializer.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "default_loss_config" for target in node.targets)
+    )
+
+    values = {
+        key.value: value.value
+        for key, value in zip(default_config.keys, default_config.values)
+        if isinstance(key, ast.Constant) and isinstance(value, ast.Constant)
+    }
+
+    assert values["type"] == "ce"
+    assert values["alpha"] is None

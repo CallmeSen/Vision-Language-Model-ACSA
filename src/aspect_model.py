@@ -23,7 +23,7 @@ from src.config import (
     MAX_PATCH_TOKENS_PER_IMAGE,
     MAX_ROI_TOKENS_PER_IMAGE,
     PATCH_RETRIEVER_HEADS,
-    LOSS_TYPE, FOCAL_GAMMA, FOCAL_ALPHA, AUX_LOSS_WEIGHT,
+    AUX_LOSS_WEIGHT,
 )
 from src.losses import focal_cross_entropy
 from src.vit_encoder import SigLIPEncoder
@@ -92,9 +92,9 @@ class MultimodalACSAModel(nn.Module):
         self.dtype = dtype
         self.num_aspects = NUM_ASPECTS
         default_loss_config = {
-            "type": LOSS_TYPE,
-            "gamma": FOCAL_GAMMA,
-            "alpha": FOCAL_ALPHA,
+            "type": "ce",
+            "gamma": 0.0,
+            "alpha": None,
             "aux_loss_weight": AUX_LOSS_WEIGHT,
         }
         self.loss_config = {**default_loss_config, **(loss_config or {})}

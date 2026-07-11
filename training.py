@@ -23,7 +23,7 @@ from src.config import (
     MAX_TEXT_LEN,
     LOSS_TYPE, FOCAL_GAMMA, FOCAL_ALPHA, AUX_LOSS_WEIGHT,
 )
-from src.losses import compute_auto_alpha, validate_alpha
+from src.losses import compute_auto_alpha, focal_cross_entropy, validate_alpha
 from src.aspect_model import MultimodalACSAModel
 from src.data import MultimodalSentimentDataset, collate_fn
 
