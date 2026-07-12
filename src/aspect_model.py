@@ -37,6 +37,21 @@ from src.attention import (
     GatedFusion,
 )
 from src.aspect_sequence import build_aspect_sequence
+from src.modalities import FULL_MODALITIES, resolve_modality_config
+
+
+_ROI_TELEMETRY_ZERO = {
+    "image_references": 0,
+    "filename_matches": 0,
+    "filename_unmatched": 0,
+    "images_with_boxes": 0,
+    "boxes_supplied": 0,
+    "boxes_seen": 0,
+    "valid_crops": 0,
+    "dropped_boxes": 0,
+    "filename_match_rate": 0.0,
+    "valid_crop_rate": 0.0,
+}
 
 
 class ClassificationHead(nn.Module):
@@ -83,6 +98,7 @@ class MultimodalACSAModel(nn.Module):
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         dtype: torch.dtype = torch.bfloat16,
         loss_config: Optional[Dict[str, Any]] = None,
+        modalities=FULL_MODALITIES,
     ):
         super().__init__()
         self.llm_name = llm_name
@@ -91,6 +107,8 @@ class MultimodalACSAModel(nn.Module):
         self.device = device
         self.dtype = dtype
         self.num_aspects = NUM_ASPECTS
+        self.modality_config = resolve_modality_config(modalities)
+        self.active_modalities = frozenset(self.modality_config["enabled"])
         default_loss_config = {
             "type": "ce",
             "gamma": 0.0,
@@ -123,25 +141,34 @@ class MultimodalACSAModel(nn.Module):
         self.tokenizer.pad_token = self.tokenizer.eos_token
 
         # ── Frozen vision backbone ──────────────────────────────────────────────
-        self.siglip = SigLIPEncoder(model_name=vit_name)
-        for param in self.siglip.parameters():
-            param.requires_grad = False
-        self.siglip.eval()
+        if self.active_modalities.intersection({"image", "patch", "roi"}):
+            self.siglip = SigLIPEncoder(model_name=vit_name)
+            for param in self.siglip.parameters():
+                param.requires_grad = False
+            self.siglip.eval()
 
         # ── Projectors ──────────────────────────────────────────────────────────
-        self.mlp_projector = MLPProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
-        self.roi_projector = RoIProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
-        # Separate lightweight projector for pooled image summaries (no patch dim)
-        self.img_sum_projector = nn.Linear(VIT_HIDDEN, LLM_HIDDEN)
+        if "patch" in self.active_modalities:
+            self.mlp_projector = MLPProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
+        if "image" in self.active_modalities:
+            self.img_sum_projector = nn.Linear(VIT_HIDDEN, LLM_HIDDEN)
+        if "roi" in self.active_modalities:
+            self.roi_projector = RoIProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
 
         # ── Aspect query table ──────────────────────────────────────────────────
         self.aspect_queries = AspectQuery(d_h=LLM_HIDDEN, num_aspects=NUM_ASPECTS)
 
         # ── Retrieval modules ────────────────────────────────────────────────────
-        self.text_retriever = TextRetriever(d_h=LLM_HIDDEN)
-        self.img_retriever = ImageRetriever(d_h=LLM_HIDDEN)
-        self.patch_retriever = PatchRetriever(d_h=LLM_HIDDEN, num_heads=PATCH_RETRIEVER_HEADS)
-        self.roi_retriever = RoiRetriever(d_h=LLM_HIDDEN)
+        if "text" in self.active_modalities:
+            self.text_retriever = TextRetriever(d_h=LLM_HIDDEN)
+        if "image" in self.active_modalities:
+            self.img_retriever = ImageRetriever(d_h=LLM_HIDDEN)
+        if "patch" in self.active_modalities:
+            self.patch_retriever = PatchRetriever(
+                d_h=LLM_HIDDEN, num_heads=PATCH_RETRIEVER_HEADS
+            )
+        if "roi" in self.active_modalities:
+            self.roi_retriever = RoiRetriever(d_h=LLM_HIDDEN)
 
         # ── Fusion ───────────────────────────────────────────────────────────────
         self.gated_fusion = GatedFusion(d_h=LLM_HIDDEN)
@@ -222,40 +249,43 @@ class MultimodalACSAModel(nn.Module):
         B = input_ids.size(0)
         device = input_ids.device
 
-        # ── Step 1: Encode once ─────────────────────────────────────────────
-        # Text: embed token IDs
-        H_txt = self._embed_tokens(input_ids)  # [B, L_txt, D_h]
+        # ── Step 1: Encode each active modality once ────────────────────────
+        H_txt = None
+        H_img_sum = None
+        H_patch_flat = None
+        H_roi_flat = None
+        img_mask = None
+        patch_mask_flat = None
+        roi_mask = None
 
-        # Images: SigLIP encode
-        patch_feats, img_summaries = self.siglip(pixel_values)  # [B,M,P,D_v], [B,M,D_v]
-        # Project patch tokens
-        H_patch = self.mlp_projector(patch_feats)  # [B, M, P, D_h]
-        H_patch = self._compress_patch_tokens(H_patch, MAX_PATCH_TOKENS_PER_IMAGE)
+        if "text" in self.active_modalities:
+            H_txt = self._embed_tokens(input_ids)  # [B, L_txt, D_h]
 
-        # Project image summaries separately (no patch dim)
-        H_img_sum = self.img_sum_projector(img_summaries)  # [B, M, D_h]
+        if self.active_modalities.intersection({"image", "patch"}):
+            # Full-image SigLIP is only required for image summaries or patches.
+            patch_feats, img_summaries = self.siglip(pixel_values)
+            img_mask = self._get_img_mask(explicit_mask=image_mask)
 
-        # ROIs: encode then project (uses raw_images for SigLIP-normed crops)
-        roi_seq = self.siglip.encode_roi(pixel_values, roi_data, raw_images)  # [B, M, K, D_v]
-        H_roi = self.roi_projector(roi_seq)  # [B, M, K, D_h]
+            if "image" in self.active_modalities:
+                H_img_sum = self.img_sum_projector(img_summaries)
 
-        # Flatten images and ROIs for retrieval
-        H_patch_flat = H_patch.flatten(1, 2)   # [B, M*P', D_h]
-        H_roi_flat  = H_roi.flatten(1, 2)      # [B, M*K', D_h]
+            if "patch" in self.active_modalities:
+                H_patch = self.mlp_projector(patch_feats)
+                H_patch = self._compress_patch_tokens(
+                    H_patch, MAX_PATCH_TOKENS_PER_IMAGE
+                )
+                H_patch_flat = H_patch.flatten(1, 2)
+                patch_mask_flat = (
+                    img_mask.unsqueeze(-1)
+                    .expand(-1, -1, H_patch.size(2))
+                    .reshape(B, -1)
+                )
 
-        # Masks: use explicit mask from dataset (not derived from pixel_values)
-        img_mask = self._get_img_mask(explicit_mask=image_mask)  # [B, M] — explicit 1/0
-
-        # Build patch mask from image_mask: valid if image is real (any patch of real img)
-        patch_mask = img_mask.unsqueeze(-1).expand(-1, -1, H_patch.size(2))  # [B, M, P]
-        patch_mask_flat = patch_mask.reshape(B, -1)  # [B, M*P]
-
-        # Build ROI mask from roi_seq BEFORE projector — roi_seq has true zeros for
-        # padded slots (encode_roi fills them with torch.zeros). The projector has Linear
-        # layers with bias, so H_roi = proj(roi_seq) is no longer zero for pad slots,
-        # making any "sum != 0" check on H_roi unreliable for masking.
-        roi_mask_pre = (roi_seq.sum(dim=-1) != 0).float()   # [B, M, K]
-        roi_mask = roi_mask_pre.flatten(1, 2)                # [B, M*K]
+        if "roi" in self.active_modalities:
+            roi_seq = self.siglip.encode_roi(pixel_values, roi_data, raw_images)
+            H_roi_flat = self.roi_projector(roi_seq).flatten(1, 2)
+            # Calculate the mask before the biased ROI projector.
+            roi_mask = (roi_seq.sum(dim=-1) != 0).float().flatten(1, 2)
 
         # Targets
         targets = self._get_targets(B, aspect_labels, device)  # [B, 6]
@@ -268,22 +298,34 @@ class MultimodalACSAModel(nn.Module):
         for a in range(self.num_aspects):
             q_a = all_queries[a].unsqueeze(0).expand(B, -1)  # [B, D_h]
 
-            # Retrieve evidence
-            h_txt_a = self.text_retriever(q_a, H_txt, attention_mask)       # [B, D_h]
-            h_img_a, _ = self.img_retriever(q_a, H_img_sum, img_mask)        # [B, D_h]
-            h_patch_a, _ = self.patch_retriever(q_a, H_patch_flat, patch_mask_flat)  # [B, D_h]
-            h_roi_a, _ = self.roi_retriever(q_a, H_roi_flat, roi_mask)     # [B, D_h]
+            # Retrieve only evidence from active modalities.
+            evidence = {}
+            h_txt_a = torch.zeros_like(q_a)
+            h_img_combined = torch.zeros_like(q_a)
+            h_roi_a = torch.zeros_like(q_a)
 
-            # Combine image summary + patch evidence (patch adds fine-grained detail)
-            h_img_combined = h_img_a + 0.3 * h_patch_a
+            if "text" in self.active_modalities:
+                h_txt_a = self.text_retriever(q_a, H_txt, attention_mask)
+                evidence["text"] = h_txt_a
 
-            # Fuse evidence
-            active_evidence = {"text", "image", "roi"}
-            h_fuse_a = self.gated_fusion({
-                "text": h_txt_a,
-                "image": h_img_combined,
-                "roi": h_roi_a,
-            })  # [B, D_h]
+            image_evidence = []
+            if "image" in self.active_modalities:
+                h_img_a, _ = self.img_retriever(q_a, H_img_sum, img_mask)
+                image_evidence.append(h_img_a)
+            if "patch" in self.active_modalities:
+                h_patch_a, _ = self.patch_retriever(
+                    q_a, H_patch_flat, patch_mask_flat
+                )
+                image_evidence.append(0.3 * h_patch_a)
+            if image_evidence:
+                h_img_combined = sum(image_evidence)
+                evidence["image"] = h_img_combined
+
+            if "roi" in self.active_modalities:
+                h_roi_a, _ = self.roi_retriever(q_a, H_roi_flat, roi_mask)
+                evidence["roi"] = h_roi_a
+
+            h_fuse_a = self.gated_fusion(evidence)  # [B, D_h]
 
             # Auxiliary presence logits
             presence_logits_a = self.presence_head(h_fuse_a).squeeze(-1)  # [B]
@@ -297,7 +339,7 @@ class MultimodalACSAModel(nn.Module):
                 roi_evi=h_roi_a,
                 fuse=h_fuse_a,
                 device=device,
-                active_evidence=active_evidence,
+                active_evidence=set(self.active_modalities),
             )
 
             # Shared LLM decoder
@@ -371,10 +413,13 @@ class MultimodalACSAModel(nn.Module):
             )["logits"]
 
     def get_roi_crop_telemetry(self):
+        if "roi" not in self.active_modalities:
+            return dict(_ROI_TELEMETRY_ZERO)
         return self.siglip.get_roi_telemetry()
 
     def reset_roi_telemetry(self):
-        self.siglip.reset_roi_telemetry()
+        if "roi" in self.active_modalities:
+            self.siglip.reset_roi_telemetry()
 
     def get_trainable_params(self) -> dict:
         total = sum(p.numel() for p in self.parameters() if p.requires_grad)
