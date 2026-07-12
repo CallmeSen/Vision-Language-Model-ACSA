@@ -38,7 +38,7 @@ class RoiTelemetryHelperTests(unittest.TestCase):
     def test_merge_roi_telemetry_combines_counters_and_calculates_rates(self):
         merged = self.merge_roi_telemetry(
             {"image_references": 8, "filename_matches": 6, "boxes_seen": 10},
-            {"valid_crops": 7, "invalid_crops": 3},
+            {"valid_crops": 7, "dropped_boxes": 3},
         )
 
         self.assertEqual(
@@ -46,9 +46,12 @@ class RoiTelemetryHelperTests(unittest.TestCase):
             {
                 "image_references": 8,
                 "filename_matches": 6,
+                "filename_unmatched": 0,
+                "images_with_boxes": 0,
+                "boxes_supplied": 0,
                 "boxes_seen": 10,
                 "valid_crops": 7,
-                "invalid_crops": 3,
+                "dropped_boxes": 3,
                 "filename_match_rate": 0.75,
                 "valid_crop_rate": 0.7,
             },

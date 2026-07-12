@@ -107,6 +107,9 @@ def resolve_loss_config(dataset, args):
     else:
         alpha = validate_alpha([float(value) for value in args.focal_alpha.split(",")])
 
+    if alpha is not None:
+        alpha = alpha.tolist() if hasattr(alpha, "tolist") else list(alpha)
+
     return {
         "type": args.loss_type,
         "gamma": args.focal_gamma,
@@ -126,9 +129,12 @@ def set_seed(seed: int):
 ROI_TELEMETRY_FIELDS = (
     "image_references",
     "filename_matches",
+    "filename_unmatched",
+    "images_with_boxes",
+    "boxes_supplied",
     "boxes_seen",
     "valid_crops",
-    "invalid_crops",
+    "dropped_boxes",
 )
 
 
@@ -153,9 +159,12 @@ def merge_roi_telemetry(dataset_telemetry: dict, crop_telemetry: dict) -> dict:
     fields = {
         "image_references",
         "filename_matches",
+        "filename_unmatched",
+        "images_with_boxes",
+        "boxes_supplied",
         "boxes_seen",
         "valid_crops",
-        "invalid_crops",
+        "dropped_boxes",
     }
     fields.update(
         key for telemetry in (dataset_telemetry, crop_telemetry)
@@ -611,17 +620,22 @@ def save_checkpoint(
         return {f"{prefix}.{k}": v for k, v in module_state.items()}
 
     full_state = {}
-    full_state.update(_flatten_with_prefix(model.mlp_projector.state_dict(), "mlp_projector"))
-    full_state.update(_flatten_with_prefix(model.roi_projector.state_dict(), "roi_projector"))
-    full_state.update(_flatten_with_prefix(model.head.state_dict(), "head"))
-    full_state.update(_flatten_with_prefix(model.aspect_queries.state_dict(), "aspect_queries"))
-    full_state.update(_flatten_with_prefix(model.text_retriever.state_dict(), "text_retriever"))
-    full_state.update(_flatten_with_prefix(model.img_retriever.state_dict(), "img_retriever"))
-    full_state.update(_flatten_with_prefix(model.patch_retriever.state_dict(), "patch_retriever"))
-    full_state.update(_flatten_with_prefix(model.roi_retriever.state_dict(), "roi_retriever"))
-    full_state.update(_flatten_with_prefix(model.gated_fusion.state_dict(), "gated_fusion"))
-    full_state.update(_flatten_with_prefix(model.img_sum_projector.state_dict(), "img_sum_projector"))
-    full_state.update(_flatten_with_prefix(model.presence_head.state_dict(), "presence_head"))
+    for attribute in (
+        "mlp_projector",
+        "roi_projector",
+        "head",
+        "aspect_queries",
+        "text_retriever",
+        "img_retriever",
+        "patch_retriever",
+        "roi_retriever",
+        "gated_fusion",
+        "img_sum_projector",
+        "presence_head",
+    ):
+        module = getattr(model, attribute, None)
+        if module is not None:
+            full_state.update(_flatten_with_prefix(module.state_dict(), attribute))
     for k, v in get_peft_model_state_dict(model.llm).items():
         full_state[f"lora.{k}"] = v
     safe_path = path.replace(".pt", "_model.safetensors")
@@ -653,39 +667,23 @@ def load_model_weights(model: MultimodalACSAModel, ckpt_path: str, device: str =
     if lora_state:
         set_peft_model_state_dict(model.llm, lora_state)
 
-    mlp = _extract_sub(loaded_state, "mlp_projector")
-    if mlp:
-        model.mlp_projector.load_state_dict(mlp, strict=False)
-    roi = _extract_sub(loaded_state, "roi_projector")
-    if roi:
-        model.roi_projector.load_state_dict(roi, strict=False)
-    head = _extract_sub(loaded_state, "head")
-    if head:
-        model.head.load_state_dict(head, strict=False)
-    asp = _extract_sub(loaded_state, "aspect_queries")
-    if asp:
-        model.aspect_queries.load_state_dict(asp, strict=False)
-    txt_r = _extract_sub(loaded_state, "text_retriever")
-    if txt_r:
-        model.text_retriever.load_state_dict(txt_r, strict=False)
-    img_r = _extract_sub(loaded_state, "img_retriever")
-    if img_r:
-        model.img_retriever.load_state_dict(img_r, strict=False)
-    patch_r = _extract_sub(loaded_state, "patch_retriever")
-    if patch_r:
-        model.patch_retriever.load_state_dict(patch_r, strict=False)
-    roi_r = _extract_sub(loaded_state, "roi_retriever")
-    if roi_r:
-        model.roi_retriever.load_state_dict(roi_r, strict=False)
-    fuse = _extract_sub(loaded_state, "gated_fusion")
-    if fuse:
-        model.gated_fusion.load_state_dict(fuse, strict=False)
-    img_sum = _extract_sub(loaded_state, "img_sum_projector")
-    if img_sum:
-        model.img_sum_projector.load_state_dict(img_sum, strict=False)
-    presence = _extract_sub(loaded_state, "presence_head")
-    if presence:
-        model.presence_head.load_state_dict(presence, strict=False)
+    for attribute in (
+        "mlp_projector",
+        "roi_projector",
+        "head",
+        "aspect_queries",
+        "text_retriever",
+        "img_retriever",
+        "patch_retriever",
+        "roi_retriever",
+        "gated_fusion",
+        "img_sum_projector",
+        "presence_head",
+    ):
+        module = getattr(model, attribute, None)
+        state = _extract_sub(loaded_state, attribute)
+        if module is not None and state:
+            module.load_state_dict(state, strict=False)
 
 
 def train(args, tokenizer, device: torch.device, output_dir: Path):
