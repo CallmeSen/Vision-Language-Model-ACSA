@@ -105,9 +105,24 @@ pip install -r requirements.txt
 
 ## Training VLM-ACSA
 
-```
+The default command runs the current full-modality focal baseline:
+
+```bash
 torchrun --standalone --nproc_per_node=1 training.py
 ```
+
+For a text-and-patch modality ablation, use a fresh output directory:
+
+```bash
+torchrun --standalone --nproc_per_node=1 training.py \
+  --output_dir outputs_text_patch \
+  --modalities text,patch \
+  --loss_type focal \
+  --focal_gamma 1.0 \
+  --focal_alpha auto
+```
+
+Select ablation candidates by development macro-F1 before evaluating the locked candidate on the test set.
 
 - Optimizer: AdamW with 2 groups (LoRA lr=2e-5, other lr=3e-5)
 - Scheduler: warmup + cosine
