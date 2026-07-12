@@ -54,13 +54,15 @@ def load_result(path: Path) -> dict[str, Any] | None:
     return value
 
 
-def flatten_metrics(result: dict[str, Any]) -> dict[str, Any]:
-    """Return stable metric names from either training or test result schema."""
+def flatten_metrics(result: dict[str, Any], split: str) -> dict[str, Any]:
+    """Normalize split-specific, overall, and bare result metric keys."""
     metrics: dict[str, Any] = {}
     for key in METRIC_KEYS:
-        value = result.get(f"overall_{key}", result.get(key))
-        if value is not None:
-            metrics[key] = value
+        for result_key in (f"{split}_{key}", f"overall_{key}", key):
+            value = result.get(result_key)
+            if value is not None:
+                metrics[key] = value
+                break
 
     per_aspect = result.get("per_aspect")
     if isinstance(per_aspect, dict):
@@ -103,7 +105,7 @@ def collect_runs(run_paths: Iterable[Path]) -> list[dict[str, Any]]:
             "enabled": list(modality_config.get("enabled", [])),
         }
         for split, result in results.items():
-            for key, value in flatten_metrics(result).items():
+            for key, value in flatten_metrics(result, split).items():
                 row[f"{split}_{key}"] = value
         rows.append(row)
     return sorted(rows, key=lambda row: (row["preset"], row["run_dir"]))

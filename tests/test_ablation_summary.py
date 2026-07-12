@@ -12,16 +12,17 @@ SCRIPT = Path(__file__).resolve().parents[1] / "summarize_ablations.py"
 
 class AblationSummaryTests(unittest.TestCase):
     def write_result(self, directory, filename, preset, **metrics):
+        metric_prefix = "dev_" if filename == "dev_result.json" else "overall_"
         payload = {
             "modality_config": {
                 "preset": preset,
                 "enabled": ["text", "patch"],
             },
-            "overall_f1_macro": metrics.get("f1_macro", 0.7),
-            "overall_f1_weighted": metrics.get("f1_weighted", 0.8),
-            "overall_precision": metrics.get("precision", 0.6),
-            "overall_recall": metrics.get("recall", 0.5),
-            "overall_accuracy": metrics.get("accuracy", 0.9),
+            f"{metric_prefix}f1_macro": metrics.get("f1_macro", 0.7),
+            f"{metric_prefix}f1_weighted": metrics.get("f1_weighted", 0.8),
+            f"{metric_prefix}precision": metrics.get("precision", 0.6),
+            f"{metric_prefix}recall": metrics.get("recall", 0.5),
+            f"{metric_prefix}accuracy": metrics.get("accuracy", 0.9),
             "per_aspect": {"Food": {"f1_macro": 0.4}},
         }
         (directory / filename).write_text(json.dumps(payload), encoding="utf-8")
