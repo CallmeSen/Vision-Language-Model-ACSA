@@ -278,7 +278,12 @@ class MultimodalACSAModel(nn.Module):
             h_img_combined = h_img_a + 0.3 * h_patch_a
 
             # Fuse evidence
-            h_fuse_a = self.gated_fusion(h_txt_a, h_img_combined, h_roi_a)  # [B, D_h]
+            active_evidence = {"text", "image", "roi"}
+            h_fuse_a = self.gated_fusion({
+                "text": h_txt_a,
+                "image": h_img_combined,
+                "roi": h_roi_a,
+            })  # [B, D_h]
 
             # Auxiliary presence logits
             presence_logits_a = self.presence_head(h_fuse_a).squeeze(-1)  # [B]
@@ -292,6 +297,7 @@ class MultimodalACSAModel(nn.Module):
                 roi_evi=h_roi_a,
                 fuse=h_fuse_a,
                 device=device,
+                active_evidence=active_evidence,
             )
 
             # Shared LLM decoder

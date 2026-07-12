@@ -12,7 +12,7 @@ Components:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Tuple
+from typing import Dict, Tuple
 
 from src.config import (
     LLM_HIDDEN,
@@ -308,30 +308,38 @@ class GatedFusion(nn.Module):
 
         self.fuse_norm = nn.LayerNorm(d_h)
 
-    def forward(
-        self,
-        h_txt: torch.Tensor,
-        h_img: torch.Tensor,
-        h_roi: torch.Tensor,
-    ) -> torch.Tensor:
+    def forward(self, evidence: Dict[str, torch.Tensor]) -> torch.Tensor:
         """
+        Fuse the supplied text, image, and/or ROI evidence vectors.
+
         Args:
-            h_txt: text evidence. Shape: [B, D_h]
-            h_img: image evidence. Shape: [B, D_h]
-            h_roi: ROI evidence. Shape: [B, D_h]
+            evidence: mapping of active modality names (text, image, roi) to
+                evidence tensors, each with shape [B, D_h].
 
         Returns:
             h_fuse: fused representation. Shape: [B, D_h]
         """
-        concat = torch.cat([h_txt, h_img, h_roi], dim=-1)  # [B, 3*D_h]
+        valid_keys = {"text", "image", "roi"}
+        if not evidence:
+            raise ValueError("GatedFusion requires at least one evidence tensor.")
+        unknown_keys = set(evidence).difference(valid_keys)
+        if unknown_keys:
+            raise ValueError(f"Unknown evidence sources: {sorted(unknown_keys)}")
+        if len(evidence) == 1:
+            return next(iter(evidence.values()))
 
-        # Three independent gates, each operating on all 3 inputs
-        g_txt = torch.sigmoid(self.gate_txt(concat) + self.gate_bias)
-        g_img = torch.sigmoid(self.gate_img(concat) + self.gate_bias)
-        g_roi = torch.sigmoid(self.gate_roi(concat) + self.gate_bias)
-
-        # Weighted sum
-        h_fuse = g_txt * h_txt + g_img * h_img + g_roi * h_roi
-
-        # No text-only residual — gates learn to weight modalities fairly
+        first_evidence = next(iter(evidence.values()))
+        placeholders = {
+            key: evidence.get(key, torch.zeros_like(first_evidence))
+            for key in ("text", "image", "roi")
+        }
+        concat = torch.cat(
+            [placeholders["text"], placeholders["image"], placeholders["roi"]], dim=-1
+        )
+        gates = {
+            "text": torch.sigmoid(self.gate_txt(concat) + self.gate_bias),
+            "image": torch.sigmoid(self.gate_img(concat) + self.gate_bias),
+            "roi": torch.sigmoid(self.gate_roi(concat) + self.gate_bias),
+        }
+        h_fuse = sum(gates[key] * value for key, value in evidence.items())
         return self.fuse_norm(h_fuse)
