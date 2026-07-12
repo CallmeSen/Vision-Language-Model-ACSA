@@ -24,6 +24,7 @@ from src.config import (
     LOSS_TYPE, FOCAL_GAMMA, FOCAL_ALPHA, AUX_LOSS_WEIGHT,
 )
 from src.losses import compute_auto_alpha, focal_cross_entropy, validate_alpha
+from src.modalities import modality_configs_match, resolve_modality_config
 from src.aspect_model import MultimodalACSAModel
 from src.data import MultimodalSentimentDataset, collate_fn
 
@@ -71,6 +72,12 @@ def parse_args():
     parser.add_argument("--focal_alpha", type=str, default=FOCAL_ALPHA)
     parser.add_argument("--aux_loss_weight", type=float, default=AUX_LOSS_WEIGHT)
     parser.add_argument("--allow_legacy_resume", action="store_true")
+    parser.add_argument(
+        "--modalities",
+        type=str,
+        default="full",
+        help="Approved modality preset: text,patch; text,image,patch; text,roi; image,patch,roi; or full.",
+    )
     return parser.parse_args()
 
 
@@ -170,9 +177,24 @@ def merge_roi_telemetry(dataset_telemetry: dict, crop_telemetry: dict) -> dict:
     return merged
 
 
-def build_result_metadata(loss_config, roi_coverage) -> dict:
+def build_result_metadata(loss_config, roi_coverage, modality_config) -> dict:
     """Build the common serializable metadata payload for result files."""
-    return {"loss_config": loss_config, "roi_coverage": roi_coverage}
+    return {
+        "loss_config": loss_config,
+        "roi_coverage": roi_coverage,
+        "modality_config": modality_config,
+    }
+
+
+def checkpoint_config_matches(checkpoint_config, current_config) -> bool:
+    """Compare serialized checkpoint modality metadata with the requested run."""
+    return modality_configs_match(checkpoint_config, current_config)
+
+
+def loss_configs_match_for_resume(checkpoint_config, current_config) -> bool:
+    """Compare loss settings that affect resumed optimization."""
+    fields = ("type", "gamma", "alpha", "aux_loss_weight")
+    return all(checkpoint_config.get(field) == current_config.get(field) for field in fields)
 
 
 def print_roi_coverage(split_name: str, coverage: dict):
@@ -566,6 +588,8 @@ def save_checkpoint(
     epoch: int,
     best_f1: float,
     path: str,
+    loss_config: dict,
+    modality_config: dict,
 ):
     """
     Save full training state + full model state dict (single model).
@@ -578,6 +602,8 @@ def save_checkpoint(
         "best_f1": best_f1,
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": scheduler.state_dict(),
+        "loss_config": loss_config,
+        "modality_config": modality_config,
     }
     torch.save(state, path)
 
@@ -667,18 +693,23 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     print(f"\n{'='*60}")
     print(f"Training MultimodalACSAModel (all {NUM_ASPECTS} aspects, encode-once, aspect-loop)")
     print(f"{'='*60}")
+    modality_config = resolve_modality_config(args.modalities)
+    print(f"Modalities: {modality_config['preset']}")
 
     train_dataset = MultimodalSentimentDataset(
         split="train",
         data_dir=args.data_dir,
+        load_roi="roi" in modality_config["enabled"],
     )
     dev_dataset = MultimodalSentimentDataset(
         split="dev",
         data_dir=args.data_dir,
+        load_roi="roi" in modality_config["enabled"],
     )
     test_dataset = MultimodalSentimentDataset(
         split="test",
         data_dir=args.data_dir,
+        load_roi="roi" in modality_config["enabled"],
     )
 
     loss_config = resolve_loss_config(train_dataset, args)
@@ -706,7 +737,11 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     )
 
     print("Initializing model (downloading base models if needed)...")
-    model = MultimodalACSAModel(use_lora=args.use_lora, loss_config=loss_config)
+    model = MultimodalACSAModel(
+        use_lora=args.use_lora,
+        loss_config=loss_config,
+        modalities=modality_config,
+    )
     model.to(device)
 
     params = model.get_trainable_params()
@@ -730,8 +765,21 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
             resume_ckpt = resume_ckpt / "last_checkpoint.pt"
         if resume_ckpt.exists():
             print(f"Resuming from checkpoint: {resume_ckpt}")
-            load_model_weights(model, str(resume_ckpt), device=str(device))
             state = torch.load(resume_ckpt, map_location=device, weights_only=False)
+            checkpoint_loss_config = state.get("loss_config")
+            checkpoint_modality_config = state.get("modality_config")
+            if checkpoint_loss_config is None or checkpoint_modality_config is None:
+                if not args.allow_legacy_resume:
+                    raise ValueError(
+                        "Checkpoint is missing loss_config or modality_config; "
+                        "pass --allow_legacy_resume to override."
+                    )
+            else:
+                if not loss_configs_match_for_resume(checkpoint_loss_config, loss_config):
+                    raise ValueError("Checkpoint loss_config does not match current loss configuration.")
+                if not checkpoint_config_matches(checkpoint_modality_config, modality_config):
+                    raise ValueError("Checkpoint modality_config does not match current modality configuration.")
+            load_model_weights(model, str(resume_ckpt), device=str(device))
             optimizer.load_state_dict(state["optimizer_state_dict"])
             scheduler.load_state_dict(state["scheduler_state_dict"])
             start_epoch = state["epoch"] + 1
@@ -791,6 +839,8 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
                 epoch=epoch,
                 best_f1=best_f1,
                 path=str(output_dir / "best_checkpoint.pt"),
+                loss_config=loss_config,
+                modality_config=modality_config,
             )
         else:
             patience_counter += 1
@@ -807,6 +857,8 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
             epoch=epoch,
             best_f1=best_f1,
             path=str(output_dir / "last_checkpoint.pt"),
+            loss_config=loss_config,
+            modality_config=modality_config,
         )
 
         # Record per-epoch results for train_result.json (no per_sample_predictions)
@@ -838,6 +890,11 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
             all_epoch_results[-1]["dev_roi_coverage"] if all_epoch_results else zero_roi_telemetry()
         ),
     }
+    train_result.update(build_result_metadata(
+        loss_config,
+        train_result["dev_roi_coverage"],
+        modality_config,
+    ))
     train_result_path = output_dir / "train_result.json"
     with open(train_result_path, "w", encoding="utf-8") as f:
         json.dump(train_result, f, indent=2, ensure_ascii=False)
@@ -859,6 +916,11 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
         "roi_coverage": best_eval_results["roi_coverage"],
         "per_aspect": best_eval_results["per_aspect"],
     }
+    dev_result.update(build_result_metadata(
+        loss_config,
+        best_eval_results["roi_coverage"],
+        modality_config,
+    ))
     dev_result_path = output_dir / "dev_result.json"
     with open(dev_result_path, "w", encoding="utf-8") as f:
         json.dump(dev_result, f, indent=2, ensure_ascii=False)
@@ -870,7 +932,11 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     print("=" * 60)
 
     # Reload model with best weights
-    model = MultimodalACSAModel(use_lora=args.use_lora, loss_config=loss_config)
+    model = MultimodalACSAModel(
+        use_lora=args.use_lora,
+        loss_config=loss_config,
+        modalities=modality_config,
+    )
     model.to(device)
     best_ckpt = str(output_dir / "best_checkpoint.pt")
     load_model_weights(model, best_ckpt, device=str(device))
@@ -896,8 +962,12 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
               f"R={metrics['recall']:.4f}  "
               f"Acc={metrics['accuracy']:.4f}")
 
-    # Save test_result.json (without per_sample_predictions)
     test_result_to_save = {k: v for k, v in test_results.items() if k != "per_sample_predictions"}
+    test_result_to_save.update(build_result_metadata(
+        loss_config,
+        test_results["roi_coverage"],
+        modality_config,
+    ))
     test_result_path = output_dir / "test_result.json"
     with open(test_result_path, "w", encoding="utf-8") as f:
         json.dump(test_result_to_save, f, indent=2, ensure_ascii=False)
@@ -929,23 +999,44 @@ def main():
         print("TEST ONLY MODE — skipping training")
         print("=" * 60)
 
+        modality_config = resolve_modality_config(args.modalities)
         train_dataset = MultimodalSentimentDataset(
             split="train",
             data_dir=args.data_dir,
+            load_roi="roi" in modality_config["enabled"],
         )
         loss_config = resolve_loss_config(train_dataset, args)
         test_dataset = MultimodalSentimentDataset(
             split="test",
             data_dir=args.data_dir,
+            load_roi="roi" in modality_config["enabled"],
         )
-
-        model = MultimodalACSAModel(use_lora=args.use_lora, loss_config=loss_config)
-        model.to(device)
 
         best_ckpt = str(output_dir / "best_checkpoint.pt")
         if not Path(best_ckpt).exists():
             print(f"ERROR: Best checkpoint not found at {best_ckpt}")
             return
+        checkpoint_state = torch.load(best_ckpt, map_location=device, weights_only=False)
+        checkpoint_modality_config = checkpoint_state.get("modality_config")
+        checkpoint_loss_config = checkpoint_state.get("loss_config")
+        if checkpoint_modality_config is None or checkpoint_loss_config is None:
+            if not args.allow_legacy_resume:
+                raise ValueError(
+                    "Checkpoint is missing loss_config or modality_config; "
+                    "pass --allow_legacy_resume to override."
+                )
+        else:
+            if not checkpoint_config_matches(checkpoint_modality_config, modality_config):
+                raise ValueError("Checkpoint modality_config does not match requested modalities.")
+            if not loss_configs_match_for_resume(checkpoint_loss_config, loss_config):
+                raise ValueError("Checkpoint loss_config does not match requested loss configuration.")
+
+        model = MultimodalACSAModel(
+            use_lora=args.use_lora,
+            loss_config=loss_config,
+            modalities=modality_config,
+        )
+        model.to(device)
         load_model_weights(model, best_ckpt, device=str(device))
         print(f"Loaded best checkpoint from {best_ckpt}")
         test_loader = DataLoader(
@@ -977,6 +1068,11 @@ def main():
                   f"Acc={metrics['accuracy']:.4f}")
 
         test_result_to_save = {k: v for k, v in test_results.items() if k != "per_sample_predictions"}
+        test_result_to_save.update(build_result_metadata(
+            loss_config,
+            test_results["roi_coverage"],
+            modality_config,
+        ))
         test_result_path = output_dir / "test_result.json"
         with open(test_result_path, "w", encoding="utf-8") as f:
             json.dump(test_result_to_save, f, indent=2, ensure_ascii=False)

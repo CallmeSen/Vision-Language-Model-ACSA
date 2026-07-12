@@ -38,9 +38,11 @@ class MultimodalSentimentDataset(Dataset):
         self,
         split: str,
         data_dir: str = DATA_DIR,
+        load_roi: bool = True,
     ):
         self.split = split
         self.data_dir = data_dir
+        self.load_roi = load_roi
 
         split_file = os.path.join(data_dir, f"{split}.json")
         with open(split_file, "r", encoding="utf-8") as f:
@@ -50,7 +52,7 @@ class MultimodalSentimentDataset(Dataset):
 
         # Load roi_data.csv: per image_name → list of {boxes, labels}
         roi_csv_path = os.path.join(data_dir, "roi_data.csv")
-        if os.path.exists(roi_csv_path):
+        if load_roi and os.path.exists(roi_csv_path):
             self.roi_df = pd.read_csv(roi_csv_path)
             self._build_roi_dict()
         else:
@@ -119,12 +121,44 @@ class MultimodalSentimentDataset(Dataset):
         """Get list of image filenames for this sample."""
         return sample.get("list_img", [])
 
+    def _find_roi_for_image(self, image_name: str) -> Optional[Dict[str, Any]]:
+        """Resolve ROI data by exact filename, then by filename stem."""
+        roi = self._roi_dict.get(image_name)
+        if roi is not None:
+            return roi
+        return self._roi_dict.get(os.path.splitext(image_name)[0])
+
     def _get_roi_for_image(self, image_name: str) -> Dict[str, Any]:
-        """Get RoI data for a single image name. Returns empty dict if not found."""
-        roi = self._roi_dict.get(image_name, None)
+        """Return copied ROI data for an image, or an empty ROI payload."""
+        roi = self._find_roi_for_image(image_name)
         if roi is None:
             return {"boxes": [], "labels": []}
-        return {"boxes": roi["boxes"][:], "labels": roi["labels"][:]}
+        return {"boxes": [box[:] for box in roi["boxes"]], "labels": roi["labels"][:]}
+
+    def get_roi_coverage(self) -> Dict[str, int]:
+        """Return deterministic ROI coverage independent of DataLoader workers."""
+        coverage = {
+            "image_references": 0,
+            "filename_matches": 0,
+            "filename_unmatched": 0,
+            "images_with_boxes": 0,
+            "boxes_supplied": 0,
+        }
+        if not self.load_roi:
+            return coverage
+        for sample in self.samples:
+            for image_name in self._get_image_names(sample):
+                coverage["image_references"] += 1
+                roi = self._find_roi_for_image(image_name)
+                if roi is None:
+                    coverage["filename_unmatched"] += 1
+                    continue
+                coverage["filename_matches"] += 1
+                box_count = len(roi["boxes"])
+                if box_count:
+                    coverage["images_with_boxes"] += 1
+                    coverage["boxes_supplied"] += box_count
+        return coverage
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         sample = self.samples[idx]

@@ -22,8 +22,17 @@ def load_training_helpers(*names):
 
 class RoiTelemetryHelperTests(unittest.TestCase):
     def setUp(self):
-        self.merge_roi_telemetry, self.build_result_metadata = load_training_helpers(
-            "merge_roi_telemetry", "build_result_metadata"
+        (
+            self.merge_roi_telemetry,
+            self.build_result_metadata,
+            self.checkpoint_config_matches,
+        ) = load_training_helpers(
+            "merge_roi_telemetry",
+            "build_result_metadata",
+            "checkpoint_config_matches",
+        )
+        self.checkpoint_config_matches.__globals__["modality_configs_match"] = (
+            lambda left, right: left["enabled"] == right["enabled"]
         )
 
     def test_merge_roi_telemetry_combines_counters_and_calculates_rates(self):
@@ -58,12 +67,21 @@ class RoiTelemetryHelperTests(unittest.TestCase):
     def test_build_result_metadata_has_exact_schema(self):
         loss_config = {"name": "focal", "gamma": 2.0}
         roi_coverage = {"boxes_seen": 4, "valid_crop_rate": 1.0}
+        modality_config = {"enabled": ("text", "patch"), "preset": "text,patch"}
 
-        metadata = self.build_result_metadata(loss_config, roi_coverage)
+        metadata = self.build_result_metadata(loss_config, roi_coverage, modality_config)
 
-        self.assertEqual(set(metadata), {"loss_config", "roi_coverage"})
+        self.assertEqual(set(metadata), {"loss_config", "roi_coverage", "modality_config"})
         self.assertIs(metadata["loss_config"], loss_config)
         self.assertIs(metadata["roi_coverage"], roi_coverage)
+        self.assertIs(metadata["modality_config"], modality_config)
+
+    def test_checkpoint_config_requires_identical_enabled_modalities(self):
+        current = {"enabled": ("text", "patch")}
+        self.assertTrue(self.checkpoint_config_matches(current, current))
+        self.assertFalse(self.checkpoint_config_matches(
+            current, {"enabled": ("text", "image", "patch")}
+        ))
 
 
 if __name__ == "__main__":
