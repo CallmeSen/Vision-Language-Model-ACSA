@@ -1,3 +1,4 @@
+import importlib
 import sys
 import types
 import unittest
@@ -8,16 +9,40 @@ import torch
 from torch import nn
 
 
-_transformers = types.ModuleType("transformers")
-_transformers.AutoModel = types.SimpleNamespace(from_pretrained=None)
-_transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=None)
-sys.modules.setdefault("transformers", _transformers)
+_MISSING = object()
+_MODULE_NAMES = ("transformers", "src.vit_encoder", "src.aspect_model")
+_original_modules = {}
+aspect_model = None
 
-_vit_encoder = types.ModuleType("src.vit_encoder")
-_vit_encoder.SigLIPEncoder = object
-sys.modules.setdefault("src.vit_encoder", _vit_encoder)
 
-import src.aspect_model as aspect_model
+def setUpModule():
+    """Import the model against test stubs without leaking module substitutions."""
+    global aspect_model
+
+    _original_modules.update(
+        {name: sys.modules.get(name, _MISSING) for name in _MODULE_NAMES}
+    )
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoModel = types.SimpleNamespace(from_pretrained=None)
+    transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=None)
+
+    vit_encoder = types.ModuleType("src.vit_encoder")
+    vit_encoder.SigLIPEncoder = object
+
+    sys.modules["transformers"] = transformers
+    sys.modules["src.vit_encoder"] = vit_encoder
+    sys.modules.pop("src.aspect_model", None)
+    aspect_model = importlib.import_module("src.aspect_model")
+
+
+def tearDownModule():
+    """Restore the exact sys.modules entries present before this test module ran."""
+    for name in _MODULE_NAMES:
+        sys.modules.pop(name, None)
+        original = _original_modules.get(name, _MISSING)
+        if original is not _MISSING:
+            sys.modules[name] = original
 
 
 class _FakeLLM(nn.Module):
