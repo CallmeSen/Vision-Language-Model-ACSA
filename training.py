@@ -1088,8 +1088,17 @@ def main():
         output_dir=output_dir,
     )
 
+    dev_result_path = output_dir / "dev_result.json"
+    with open(dev_result_path, "r", encoding="utf-8") as f:
+        dev_result = json.load(f)
+
     results = {
         "best_f1": best_f1,
+        **build_result_metadata(
+            dev_result["loss_config"],
+            dev_result["roi_coverage"],
+            dev_result["modality_config"],
+        ),
     }
     results_path = output_dir / "training_results.json"
     with open(results_path, "w") as f:
