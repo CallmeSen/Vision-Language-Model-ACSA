@@ -738,7 +738,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     model = MultimodalACSAModel(
         use_lora=args.use_lora,
         loss_config=loss_config,
-        modalities=modality_config,
+        modalities=modality_config["enabled"],
     )
     model.to(device)
 
@@ -933,7 +933,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     model = MultimodalACSAModel(
         use_lora=args.use_lora,
         loss_config=loss_config,
-        modalities=modality_config,
+        modalities=modality_config["enabled"],
     )
     model.to(device)
     best_ckpt = str(output_dir / "best_checkpoint.pt")
@@ -1032,7 +1032,7 @@ def main():
         model = MultimodalACSAModel(
             use_lora=args.use_lora,
             loss_config=loss_config,
-            modalities=modality_config,
+            modalities=modality_config["enabled"],
         )
         model.to(device)
         load_model_weights(model, best_ckpt, device=str(device))
