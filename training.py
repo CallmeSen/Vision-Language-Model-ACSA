@@ -2,9 +2,11 @@ import os
 import gc
 import json
 import argparse
+import random
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -120,10 +122,19 @@ def resolve_loss_config(dataset, args):
 
 
 def set_seed(seed: int):
-    import random
     random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(False)
+
+
+def seed_worker(worker_id: int):
+    worker_seed = torch.initial_seed() % 2**32
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
 
 
 ROI_TELEMETRY_FIELDS = (
@@ -712,26 +723,31 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
 
     loss_config = resolve_loss_config(train_dataset, args)
 
+    train_generator = torch.Generator()
+    train_generator.manual_seed(args.seed)
+    loader_kwargs = {
+        "num_workers": args.num_workers,
+        "collate_fn": collate_fn,
+        "worker_init_fn": seed_worker,
+    }
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=args.num_workers,
-        collate_fn=collate_fn,
+        generator=train_generator,
+        **loader_kwargs,
     )
     dev_loader = DataLoader(
         dev_dataset,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
-        collate_fn=collate_fn,
+        **loader_kwargs,
     )
     test_loader = DataLoader(
         test_dataset,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
-        collate_fn=collate_fn,
+        **loader_kwargs,
     )
 
     print("Initializing model (downloading base models if needed)...")
@@ -1043,6 +1059,7 @@ def main():
             shuffle=False,
             num_workers=args.num_workers,
             collate_fn=collate_fn,
+            worker_init_fn=seed_worker,
         )
 
         test_results = test_epoch(

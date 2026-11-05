@@ -131,16 +131,16 @@ def test_epoch(
             targets = outputs["targets"]  # [B*6]
 
             B = input_ids.size(0)
+            logits_view = logits.view(B, NUM_ASPECTS, -1)
+            targets_view = targets.view(B, NUM_ASPECTS)
             for asp_idx in range(NUM_ASPECTS):
-                start = asp_idx * B
-                end = start + B
-                preds = logits[start:end].argmax(dim=-1).cpu().tolist()
-                labels = targets[start:end].cpu().tolist()
+                preds = logits_view[:, asp_idx, :].argmax(dim=-1).cpu().tolist()
+                labels = targets_view[:, asp_idx].cpu().tolist()
                 aspect_preds[asp_idx].extend(preds)
                 aspect_labels_acc[asp_idx].extend(labels)
 
             # Per-sample predictions
-            logits_per_sample = logits.view(B, NUM_ASPECTS, -1)  # [B, 6, 4]
+            logits_per_sample = logits_view  # [B, 6, 4]
             probs_per_sample = torch.softmax(logits_per_sample, dim=-1).cpu().tolist()
 
             for b in range(B):

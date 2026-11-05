@@ -188,3 +188,7 @@ cython_debug/
 /output_model_v1
 /output_model_v4
 /output_model_v5
+/.claude
+/outputs
+/outputs_focal_balanced
+/docs/superpowers

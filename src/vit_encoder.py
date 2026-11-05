@@ -7,6 +7,7 @@ from src.config import VIT_NAME, VIT_HIDDEN, IMAGE_SIZE
 
 
 ROI_CROP_SIZE = 256
+ROI_COORD_SOURCE_SIZE = 512
 
 
 class SigLIPEncoder(nn.Module):
@@ -24,6 +25,7 @@ class SigLIPEncoder(nn.Module):
 
         self.hidden_size = self._get_hidden_size()
         self.num_patches = self._compute_num_patches()
+        self.reset_roi_telemetry()
 
         for p in self.model.parameters():
             p.requires_grad = False
@@ -101,25 +103,71 @@ class SigLIPEncoder(nn.Module):
                 summary = last_hidden.mean(dim=1)
         return summary.squeeze(0)
 
+    def reset_roi_telemetry(self) -> None:
+        """Reset ROI crop counters before processing a train, dev, or test split."""
+        self._roi_telemetry = {
+            "boxes_seen": 0,
+            "valid_crops": 0,
+            "dropped_boxes": 0,
+        }
+
+    def get_roi_telemetry(self) -> Dict[str, int]:
+        """Return a snapshot of ROI crop counters accumulated since the last reset."""
+        return dict(self._roi_telemetry)
+
+    def reset_roi_telemetry(self) -> None:
+        """Reset ROI crop counters before processing a train, dev, or test split."""
+        self._roi_telemetry = {
+            "boxes_seen": 0,
+            "valid_crops": 0,
+            "dropped_boxes": 0,
+        }
+
+    def get_roi_telemetry(self) -> Dict[str, int]:
+        """Return a snapshot of ROI crop counters accumulated since the last reset."""
+        return dict(self._roi_telemetry)
+
     def _process_roi_crops(self, raw_img: Image.Image, boxes: List[List[float]]) -> torch.Tensor:
         """Crop ROI regions from raw PIL image, process through SigLIP processor.
         Returns [K, 3, H, W] tensor of SigLIP-normalized ROI crops, or empty tensor."""
         if not boxes:
             return torch.zeros(0, 3, ROI_CROP_SIZE, ROI_CROP_SIZE, dtype=torch.float32)
 
+        if not hasattr(self, "_roi_telemetry"):
+            self.reset_roi_telemetry()
         crops = []
         W_img, H_img = raw_img.size
         for box in boxes:
+            self._roi_telemetry["boxes_seen"] += 1
             x1, y1, x2, y2 = [float(c) for c in box]
-            px1 = max(0, int(round(x1 * W_img)))
-            py1 = max(0, int(round(y1 * H_img)))
-            px2 = min(W_img, int(round(x2 * W_img)))
-            py2 = min(H_img, int(round(y2 * H_img)))
+            max_coord = max(abs(x1), abs(y1), abs(x2), abs(y2))
+            if max_coord <= 1.0:
+                px1 = int(round(x1 * W_img))
+                py1 = int(round(y1 * H_img))
+                px2 = int(round(x2 * W_img))
+                py2 = int(round(y2 * H_img))
+            elif max_coord > max(W_img, H_img):
+                px1 = int(round(x1 * W_img / ROI_COORD_SOURCE_SIZE))
+                py1 = int(round(y1 * H_img / ROI_COORD_SOURCE_SIZE))
+                px2 = int(round(x2 * W_img / ROI_COORD_SOURCE_SIZE))
+                py2 = int(round(y2 * H_img / ROI_COORD_SOURCE_SIZE))
+            else:
+                px1 = int(round(x1))
+                py1 = int(round(y1))
+                px2 = int(round(x2))
+                py2 = int(round(y2))
+
+            px1 = min(W_img, max(0, px1))
+            py1 = min(H_img, max(0, py1))
+            px2 = min(W_img, max(0, px2))
+            py2 = min(H_img, max(0, py2))
             if px2 <= px1 or py2 <= py1:
+                self._roi_telemetry["dropped_boxes"] += 1
                 continue
             crop = raw_img.crop((px1, py1, px2, py2)).resize((ROI_CROP_SIZE, ROI_CROP_SIZE), Image.LANCZOS)
             inputs = self.processor(images=crop, return_tensors="pt")
             crops.append(inputs["pixel_values"][0])
+            self._roi_telemetry["valid_crops"] += 1
 
         if not crops:
             return torch.zeros(0, 3, ROI_CROP_SIZE, ROI_CROP_SIZE, dtype=torch.float32)
@@ -201,6 +249,8 @@ class SigLIPEncoder(nn.Module):
                 if raw_img is not None:
                     crops = self._process_roi_crops(raw_img, boxes)
                 else:
+                    self._roi_telemetry["boxes_seen"] += len(boxes)
+                    self._roi_telemetry["dropped_boxes"] += len(boxes)
                     crops = torch.zeros(0, 3, ROI_CROP_SIZE, ROI_CROP_SIZE, dtype=torch.float32)
 
                 if crops.size(0) == 0:

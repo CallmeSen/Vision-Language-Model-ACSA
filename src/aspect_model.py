@@ -150,10 +150,10 @@ class MultimodalACSAModel(nn.Module):
         # ── Projectors ──────────────────────────────────────────────────────────
         if "patch" in self.active_modalities:
             self.mlp_projector = MLPProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
-        if "image" in self.active_modalities:
-            self.img_sum_projector = nn.Linear(VIT_HIDDEN, LLM_HIDDEN)
         if "roi" in self.active_modalities:
             self.roi_projector = RoIProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
+        if "image" in self.active_modalities:
+            self.img_sum_projector = nn.Linear(VIT_HIDDEN, LLM_HIDDEN)
 
         # ── Aspect query table ──────────────────────────────────────────────────
         self.aspect_queries = AspectQuery(d_h=LLM_HIDDEN, num_aspects=NUM_ASPECTS)
