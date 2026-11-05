@@ -40,7 +40,7 @@ We propose the **VLM-ACSA (Vision Language Model Aspect-Category Sentiment Analy
 ## Model Backbones
 
 - **Vision backbone**: SigLIP2-Large (`google/siglip2-so400m-patch16-256`), frozen
-- **LLM backbone**: Qwen/Qwen3-4B-Instruct-2507, fine-tuned with LoRA (rank=64)
+- **LLM backbone**: Qwen/Qwen3-4B-Instruct-2507; base weights frozen, LoRA rank=32 trainable
 
 ## Pipeline
 
@@ -48,12 +48,14 @@ We propose the **VLM-ACSA (Vision Language Model Aspect-Category Sentiment Analy
 Input: comment + images [B, M, 3, 256, 256] + roi_data per image
   |
   v
-ENCODING (all frozen)
-  comment ──► llm.embed_tokens() ─────► H_txt [B, L_txt, 2560]
-  images ───► SigLIPEncoder ──► patch_feats [B, M, P, 1152]
-               │              img_summaries [B, M, 1152]
-               └─► encode_roi(pixel_values, roi_data)
-                                       └─► roi_seq [B, M, K, 1152]
+ENCODING (once per batch)
+  comment ──► Qwen full-review contextual encoder (default; LoRA trainable)
+              └─► H_txt [B, L_txt, 2560]
+              `embedding` mode uses static token embeddings for ablation
+  images ───► frozen SigLIPEncoder ──► patch_feats [B, M, P, 1152]
+                  │                   img_summaries [B, M, 1152]
+                  └─► encode_roi(pixel_values, roi_data)
+                                          └─► roi_seq [B, M, K, 1152]
   |
   v
 PROJECTION (trainable)
@@ -72,7 +74,7 @@ ASPECT LOOP (shared weights, 6 iterations)
     [ASP | TXT | IMG | ROI | FUSE] ──► Qwen3-4B + LoRA ──► logits_a [B, 4]
   |
   v
-CrossEntropyLoss on logits [B*6, 4] vs targets [B*6]
+CrossEntropy/Focal loss on logits [B*6, 4] vs targets [B*6]
 ```
 
 ## Key Innovations vs Baseline
@@ -86,15 +88,6 @@ CrossEntropyLoss on logits [B*6, 4] vs targets [B*6]
 | Fusion | None (LLM handles) | Learnable gated fusion |
 | Aspect handling | Single LLM forward | Loop 6× with shared decoder |
 
-## Trainable Parameters
-
-| Component | Parameters |
-|-----------|-----------|
-| LoRA (Qwen3-4B) | ~23.6M |
-| Projection layers | ~193.1M |
-| Retrievers + Fusion | ~15K |
-| **Total trainable** | **~216.7M** |
-
 # Running The Code
 
 ## Install Requirements
@@ -105,34 +98,48 @@ pip install -r requirements.txt
 
 ## Training VLM-ACSA
 
-The default command runs the current full-modality focal baseline:
+Training defaults to all modalities, focal loss, and contextual Qwen text encoding:
 
 ```bash
 torchrun --standalone --nproc_per_node=1 training.py
 ```
 
-For a text-and-patch modality ablation, use a fresh output directory:
+R1 contextual text encoding runs Qwen on the complete review before aspect
+retrieval. Use `--text_encoder_mode embedding` for the static-embedding
+ablation; use a fresh output directory when comparing modes.
+
+Contextual mode adds a full-review Qwen forward with LoRA gradients before the
+six shared aspect-decoder passes, so it requires more activation memory than
+the static-embedding ablation.
 
 ```bash
 torchrun --standalone --nproc_per_node=1 training.py \
   --output_dir outputs_text_patch \
   --modalities text,patch \
+  --text_encoder_mode contextual \
   --loss_type focal \
   --focal_gamma 1.0 \
   --focal_alpha auto
 ```
 
-Select ablation candidates by development macro-F1 before evaluating the locked candidate on the test set.
+R0 reports pooled macro-F1 and the unweighted mean of six per-aspect macro-F1
+scores. Checkpoint selection and early stopping use `mean_aspect_macro_f1`;
+per-class reports always use class IDs `0..3`. The pooled score remains in
+result JSON as `pooled_macro_f1` (and the legacy `overall_f1_macro` alias).
+
+Training evaluates only on the development split. After locking a candidate,
+run test evaluation explicitly:
+
+```bash
+torchrun --standalone --nproc_per_node=1 training.py --test_only
+```
+
+This updates `<output_dir>/test_result.json` without retraining. `test_eval.py`
+is an alternative standalone evaluator for the same checkpoint.
 
 - Optimizer: AdamW with 2 groups (LoRA lr=2e-5, other lr=3e-5)
 - Scheduler: warmup + cosine
-- Early stopping: patience=4 on dev macro-F1
-
-## Evaluation
-
-```
-torchrun --standalone --nproc_per_node=1 test_eval.py
-```
+- Early stopping: patience=4 on development mean-aspect macro-F1
 
 ## Inference
 
@@ -150,6 +157,11 @@ results = predict_all_aspects(
 ```
 
 # Experiment Results
+
+**Historical results below predate R0/R1.** Their macro-F1 values are pooled
+over review-aspect labels and are not directly comparable to current
+mean-aspect checkpoint selection. No post-R0/R1 model results are recorded here.
+
 
 ## Training Progress
 

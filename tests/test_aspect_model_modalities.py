@@ -50,13 +50,32 @@ class _FakeLLM(nn.Module):
         super().__init__()
         self.embedding = nn.Embedding(16, hidden_size)
         self.calls = 0
+        self.contextual_calls = 0
+        self.last_input_ids = None
+        self.last_attention_mask = None
+        self.last_use_cache = None
 
     def get_input_embeddings(self):
         return self.embedding
 
-    def forward(self, inputs_embeds, **_kwargs):
+    def forward(
+        self,
+        inputs_embeds=None,
+        input_ids=None,
+        attention_mask=None,
+        use_cache=None,
+        **_kwargs,
+    ):
         self.calls += 1
-        return SimpleNamespace(last_hidden_state=inputs_embeds)
+        if input_ids is not None:
+            self.contextual_calls += 1
+            self.last_input_ids = input_ids.detach().clone()
+            self.last_attention_mask = attention_mask.detach().clone()
+            self.last_use_cache = use_cache
+            hidden_states = self.embedding(input_ids).cumsum(dim=1)
+        else:
+            hidden_states = inputs_embeds
+        return SimpleNamespace(last_hidden_state=hidden_states)
 
 
 class _FakeSigLIP(nn.Module):
@@ -186,11 +205,19 @@ class MultimodalACSAModelModalityExecutionTests(unittest.TestCase):
         }
 
     def test_text_roi_avoids_full_image_and_patch_components_but_encodes_roi(self):
-        model = aspect_model.MultimodalACSAModel(use_lora=False, modalities="text,roi")
+        model = aspect_model.MultimodalACSAModel(
+            use_lora=False, modalities="text,roi"
+        )
 
         result = model(**self.inputs)
 
         self.assertEqual(result["logits"].shape, (6, 4))
+        self.assertEqual(model.llm.contextual_calls, 1)
+        self.assertTrue(torch.equal(model.llm.last_input_ids, self.inputs["input_ids"]))
+        self.assertTrue(
+            torch.equal(model.llm.last_attention_mask, self.inputs["attention_mask"])
+        )
+        self.assertFalse(model.llm.last_use_cache)
         self.assertEqual(model.siglip.forward_calls, 0)
         self.assertEqual(model.siglip.roi_calls, 1)
         self.assertEqual(model.text_retriever.calls, 6)
@@ -216,7 +243,9 @@ class MultimodalACSAModelModalityExecutionTests(unittest.TestCase):
         self.assertFalse(hasattr(model, "text_retriever"))
 
     def test_inactive_roi_telemetry_is_stable_zeroes(self):
-        model = aspect_model.MultimodalACSAModel(use_lora=False, modalities="text,patch")
+        model = aspect_model.MultimodalACSAModel(
+            use_lora=False, modalities="text,patch", text_encoder_mode="embedding"
+        )
 
         self.assertEqual(
             model.get_roi_crop_telemetry(),

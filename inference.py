@@ -8,7 +8,7 @@ from PIL import Image
 
 from src.config import (
     LLM_NAME, VIT_NAME, ASPECT_LABELS, NUM_ASPECTS, IMAGE_SIZE, MAX_TEXT_LEN,
-    DATA_DIR, OUTPUT_DIR,
+    MAX_IMAGES, DATA_DIR, OUTPUT_DIR,
 )
 from src.aspect_model import MultimodalACSAModel
 from transformers import AutoTokenizer, AutoProcessor
@@ -43,55 +43,93 @@ def load_model(checkpoint_path: Optional[str], device: str = "cuda") -> Multimod
     """
     from training import load_model_weights
 
-    model = MultimodalACSAModel(use_lora=True).to(device)
-    if checkpoint_path:
-        ckpt = Path(checkpoint_path)
-        if ckpt.is_dir():
-            ckpt = ckpt / "best_checkpoint.pt"
-        if ckpt.exists():
-            load_model_weights(model, str(ckpt), device=device)
-            print(f"Loaded weights from {ckpt}")
-        else:
-            print(f"Warning: checkpoint not found at {ckpt}, using random weights")
+    if not checkpoint_path:
+        return MultimodalACSAModel(use_lora=True).to(device)
+
+    ckpt = Path(checkpoint_path)
+    if ckpt.is_dir():
+        ckpt = ckpt / "best_checkpoint.pt"
+    if not ckpt.exists():
+        print(f"Warning: checkpoint not found at {ckpt}, using random weights")
+        return MultimodalACSAModel(use_lora=True).to(device)
+
+    checkpoint_state = torch.load(ckpt, map_location=device, weights_only=False)
+    modality_config = checkpoint_state.get(
+        "modality_config",
+        {"enabled": ("text", "image", "patch", "roi")},
+    )
+    model = MultimodalACSAModel(
+        use_lora=True,
+        loss_config=checkpoint_state.get("loss_config"),
+        modalities=modality_config["enabled"],
+        text_encoder_mode=checkpoint_state.get("text_encoder_mode", "embedding"),
+    ).to(device)
+    load_model_weights(model, str(ckpt), device=device)
+    print(f"Loaded weights from {ckpt}")
     return model
+
+
+def _load_pil_image(image_path: str, size: int) -> Image.Image:
+    with Image.open(image_path) as image:
+        return image.convert("RGB").resize(
+            (size, size), resample=Image.Resampling.LANCZOS
+        )
+
+
+def _encode_pil_image(image: Image.Image) -> torch.Tensor:
+    processor = _get_siglip_processor()
+    inputs = processor(images=image, return_tensors="pt")
+    return inputs["pixel_values"][0]
 
 
 def preprocess_image(
     image_path: str,
     size: int = IMAGE_SIZE,
 ) -> torch.Tensor:
-    """
-    Load and preprocess a single image using SigLIP processor.
-    Returns [3, H, W] tensor normalized by the processor.
-    """
-    processor = _get_siglip_processor()
-    img = Image.open(image_path).convert("RGB")
-    inputs = processor(images=img, return_tensors="pt")
-    pixel_values = inputs["pixel_values"][0]  # [3, H, W]
-    return pixel_values
+    """Return one resized image normalized by the SigLIP processor."""
+    return _encode_pil_image(_load_pil_image(image_path, size))
+
+
+def _prepare_image_inputs(
+    image_paths: List[str],
+    max_images: int = MAX_IMAGES,
+    size: int = IMAGE_SIZE,
+):
+    """Return padded pixel values, a real-image mask, and ROI source images."""
+    pixel_values = []
+    raw_images = []
+    image_mask = torch.zeros(max_images, dtype=torch.float32)
+    for image_idx in range(max_images):
+        if image_idx >= len(image_paths):
+            pixel_values.append(torch.zeros(3, size, size))
+            raw_images.append(None)
+            continue
+        try:
+            image = _load_pil_image(image_paths[image_idx], size)
+            pixel_values.append(_encode_pil_image(image))
+            raw_images.append(image)
+            image_mask[image_idx] = 1.0
+        except Exception:
+            pixel_values.append(torch.zeros(3, size, size))
+            raw_images.append(None)
+    return torch.stack(pixel_values), image_mask, raw_images
 
 
 def preprocess_images(
     image_paths: List[str],
-    max_images: int = 7,
+    max_images: int = MAX_IMAGES,
     size: int = IMAGE_SIZE,
 ) -> torch.Tensor:
-    """
-    Load and stack multiple images.
-    Returns [max_images, 3, H, W] tensor.
-    """
-    images = []
-    for path in image_paths[:max_images]:
-        try:
-            img_tensor = preprocess_image(path, size=size)
-            images.append(img_tensor)
-        except Exception:
-            pass
+    """Load and pad images to [max_images, 3, H, W]."""
+    pixel_values, _, _ = _prepare_image_inputs(image_paths, max_images, size)
+    return pixel_values
 
-    while len(images) < max_images:
-        images.append(torch.zeros(3, size, size))
 
-    return torch.stack(images)
+def _prepare_roi_data(roi_data):
+    roi_slots = list(roi_data or [])[:MAX_IMAGES]
+    while len(roi_slots) < MAX_IMAGES:
+        roi_slots.append({"boxes": [], "labels": []})
+    return roi_slots
 
 
 def predict_all_aspects(
@@ -109,13 +147,10 @@ def predict_all_aspects(
     """
     model.eval()
 
-    pixel_values = preprocess_images(image_paths).to(device)
-
-    aspect_labels = {i: 0 for i in range(NUM_ASPECTS)}
-
-    # Default roi_data: empty boxes for each image, wrapped as per-sample list
-    if roi_data is None:
-        roi_data = [[{"boxes": [], "labels": []} for _ in image_paths[:7]]]
+    pixel_values, image_mask, raw_images = _prepare_image_inputs(image_paths)
+    pixel_values = pixel_values.to(device)
+    image_mask = image_mask.unsqueeze(0).to(device)
+    roi_data = [_prepare_roi_data(roi_data)]
 
     encodings = tokenizer(
         comment,
@@ -126,6 +161,7 @@ def predict_all_aspects(
     )
     input_ids = encodings["input_ids"].to(device)
     attention_mask = encodings["attention_mask"].to(device)
+    aspect_labels = [{j: 0 for j in range(NUM_ASPECTS)}]
 
     with torch.no_grad():
         logits = model.inference(
@@ -133,12 +169,14 @@ def predict_all_aspects(
             attention_mask=attention_mask,
             pixel_values=pixel_values.unsqueeze(0),
             roi_data=roi_data,
-            aspect_labels=[aspect_labels],
+            aspect_labels=aspect_labels,
+            image_mask=image_mask,
+            raw_images=[raw_images],
         )
 
     results = {}
     for asp_idx, aspect_name in enumerate(ASPECT_LABELS):
-        probs = logits[asp_idx].cpu().tolist()
+        probs = torch.softmax(logits[asp_idx].float(), dim=-1).cpu().tolist()
         pred_id = int(torch.argmax(logits[asp_idx]).item())
 
         results[aspect_name] = {
@@ -170,15 +208,18 @@ def predict_batch(
         batch_images = image_paths_list[i : i + batch_size]
         B = len(batch_comments)
 
-        pixel_values_list = []
-        for paths in batch_images:
-            pv = preprocess_images(paths)
-            pixel_values_list.append(pv)
-        pixel_values = torch.stack(pixel_values_list).to(device)
+        prepared_images = [
+            _prepare_image_inputs(paths) for paths in batch_images
+        ]
+        pixel_values = torch.stack([item[0] for item in prepared_images]).to(device)
+        image_mask = torch.stack([item[1] for item in prepared_images]).to(device)
+        raw_images = [item[2] for item in prepared_images]
 
         aspect_labels = [{j: 0 for j in range(NUM_ASPECTS)} for _ in range(B)]
 
-        roi_data = [[{"boxes": [], "labels": []} for _ in range(len(paths))] for paths in batch_images]
+        roi_data = [
+            _prepare_roi_data(None) for _ in range(B)
+        ]
 
         encodings = tokenizer(
             batch_comments,
@@ -197,14 +238,18 @@ def predict_batch(
                 pixel_values=pixel_values,
                 roi_data=roi_data,
                 aspect_labels=aspect_labels,
+                image_mask=image_mask,
+                raw_images=raw_images,
             )
 
-        logits_per_sample = logits.view(B, NUM_ASPECTS, -1)
+        logits_per_sample = logits.reshape(B, NUM_ASPECTS, -1)
 
         for b, comment in enumerate(batch_comments):
             sample_result = {}
             for asp_idx, aspect_name in enumerate(ASPECT_LABELS):
-                probs = logits_per_sample[b, asp_idx].cpu().tolist()
+                probs = torch.softmax(
+                    logits_per_sample[b, asp_idx].float(), dim=-1
+                ).cpu().tolist()
                 pred_id = int(torch.argmax(logits_per_sample[b, asp_idx]).item())
 
                 sample_result[aspect_name] = {

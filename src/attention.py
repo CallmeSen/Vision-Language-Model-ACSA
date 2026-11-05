@@ -103,24 +103,34 @@ class _CrossAttention(nn.Module):
         scale = D ** -0.5
         attn = (q * scale) @ k.transpose(-2, -1)  # [B, H, 1, L]
 
-        # Expand mask: [B, L] -> [B, 1, 1, L]
+        empty_rows = None
         if mask is not None:
-            mask = mask.to(q.device)
-            mask = mask.unsqueeze(1).unsqueeze(1)  # [B, 1, 1, L]
-            attn = attn.masked_fill(mask == 0, float("-inf"))
+            valid_mask = mask.to(device=q.device, dtype=torch.bool)
+            empty_rows = ~valid_mask.any(dim=-1)
+            expanded_mask = valid_mask.unsqueeze(1).unsqueeze(1)
+            attn = attn.masked_fill(~expanded_mask, float("-inf"))
+            # Give empty rows a finite softmax input, then zero their weights.
+            attn = attn.masked_fill(
+                empty_rows[:, None, None, None], 0.0
+            )
 
-        attn_weights = F.softmax(attn, dim=-1)  # [B, H, 1, L]
-        out = attn_weights @ v  # [B, H, 1, D]
+        attn_weights = F.softmax(attn, dim=-1)
+        if mask is not None:
+            attn_weights = attn_weights.masked_fill(
+                ~valid_mask.unsqueeze(1).unsqueeze(1), 0.0
+            )
+        out = attn_weights @ v
 
         # Average over heads and squeeze
-        out = out.transpose(1, 2).contiguous().view(B, 1, H * D).squeeze(1)  # [B, D_h]
+        out = out.transpose(1, 2).contiguous().view(B, 1, H * D).squeeze(1)
 
-        # Project and residual-norm
-        out = self.o_proj(out)  # [B, D_h]
-        out = self.norm(out)
+        # Project and residual-norm. Empty rows remain exact zero after bias.
+        out = self.norm(self.o_proj(out))
+        if empty_rows is not None:
+            out = out.masked_fill(empty_rows.unsqueeze(-1), 0.0)
 
-        # Average attn weights over heads for reporting: [B, L]
-        attn_weights_avg = attn_weights.squeeze(2).mean(dim=1)  # [B, L]
+        # Average attention weights over heads for reporting: [B, L]
+        attn_weights_avg = attn_weights.squeeze(2).mean(dim=1)
 
         return out, attn_weights_avg
 

@@ -15,7 +15,7 @@ def load_training_helpers(*names):
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name in names
     ]
-    namespace = {}
+    namespace = {"METRIC_CONFIG": {"selection_metric": "mean_aspect_macro_f1"}}
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(TRAINING_PATH), "exec"), namespace)
     return [namespace[name] for name in names]
 
@@ -74,10 +74,17 @@ class RoiTelemetryHelperTests(unittest.TestCase):
 
         metadata = self.build_result_metadata(loss_config, roi_coverage, modality_config)
 
-        self.assertEqual(set(metadata), {"loss_config", "roi_coverage", "modality_config"})
+        self.assertEqual(
+            set(metadata),
+            {"loss_config", "roi_coverage", "modality_config", "metric_config"},
+        )
         self.assertIs(metadata["loss_config"], loss_config)
         self.assertIs(metadata["roi_coverage"], roi_coverage)
         self.assertIs(metadata["modality_config"], modality_config)
+        self.assertEqual(
+            metadata["metric_config"]["selection_metric"],
+            "mean_aspect_macro_f1",
+        )
 
     def test_checkpoint_config_requires_identical_enabled_modalities(self):
         current = {"enabled": ("text", "patch")}

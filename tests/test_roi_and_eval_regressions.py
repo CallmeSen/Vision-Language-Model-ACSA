@@ -19,6 +19,7 @@ _STUBBED_MODULES = (
     "src.data",
     "src.vit_encoder",
     "src.aspect_model",
+    "src.metrics",
     "pandas",
     "sklearn",
     "sklearn.metrics",
@@ -68,6 +69,7 @@ def install_lightweight_src_stubs():
 
     pandas = types.ModuleType("pandas")
     pandas.read_csv = lambda *args, **kwargs: None
+    pandas.DataFrame = type("DataFrame", (), {})
     sys.modules["pandas"] = pandas
     return config
 
@@ -131,14 +133,29 @@ class TestEvalRegressionTests(unittest.TestCase):
         def accuracy_score(labels, preds):
             return sum(int(a == b) for a, b in zip(labels, preds)) / len(labels)
 
-        def metric_stub(labels, preds, average="macro", zero_division=0):
+        def metric_stub(y_true, y_pred, average="macro", zero_division=0, **kwargs):
             if average is None:
                 return torch.zeros(4).numpy()
-            return accuracy_score(labels, preds)
+            return accuracy_score(y_true, y_pred)
+
+        def precision_recall_fscore_support(
+            y_true, y_pred, labels=None, zero_division=0
+        ):
+            return (
+                torch.zeros(4).numpy(),
+                torch.zeros(4).numpy(),
+                torch.zeros(4).numpy(),
+                torch.zeros(4, dtype=torch.long).numpy(),
+            )
+
+        def confusion_matrix(y_true, y_pred, labels=None):
+            return torch.zeros(4, 4, dtype=torch.long).numpy()
 
         metrics.f1_score = metric_stub
         metrics.precision_score = metric_stub
         metrics.recall_score = metric_stub
+        metrics.precision_recall_fscore_support = precision_recall_fscore_support
+        metrics.confusion_matrix = confusion_matrix
         metrics.accuracy_score = accuracy_score
         sklearn.metrics = metrics
         sys.modules["sklearn"] = sklearn
@@ -197,7 +214,9 @@ class TestEvalRegressionTests(unittest.TestCase):
             }
         ]
 
-        with patch.object(test_eval, "autocast", lambda *args, **kwargs: nullcontext()):
+        with patch.object(
+            test_eval.torch, "autocast", lambda *args, **kwargs: nullcontext()
+        ):
             results = test_eval.test_epoch(
                 FakeModel(), dataloader, FakeTokenizer(), torch.device("cpu")
             )

@@ -215,7 +215,9 @@ def _load_models():
         current_module = _load_source("_parity_current_aspect_model", current)
         reference_module = _load_source("_parity_reference_aspect_model", reference)
         torch.manual_seed(1729)
-        current_model = current_module.MultimodalACSAModel(use_lora=False, dtype=torch.float32)
+        current_model = current_module.MultimodalACSAModel(
+            use_lora=False, dtype=torch.float32, text_encoder_mode="embedding"
+        )
         torch.manual_seed(1729)
         reference_model = reference_module.MultimodalACSAModel(use_lora=False, dtype=torch.float32)
     return current_model, reference_model

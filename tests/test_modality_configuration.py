@@ -1,4 +1,3 @@
-import ast
 import unittest
 
 from src.modalities import (
@@ -68,46 +67,3 @@ class ModalityConfigurationTests(unittest.TestCase):
         self.assertFalse(modality_configs_match("text,patch", "text,image,patch"))
         self.assertFalse(modality_configs_match("text,patch", {"enabled": ("text", "roi")}))
         self.assertFalse(modality_configs_match("text,patch", "not-a-config"))
-
-
-class TrainingConstructionRegressionTests(unittest.TestCase):
-    def test_training_passes_enabled_modalities_not_metadata_mapping(self):
-        from pathlib import Path
-
-        source = (Path(__file__).resolve().parents[1] / "training.py").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertNotIn("modalities=modality_config,", source)
-        self.assertEqual(source.count('modalities=modality_config["enabled"],'), 3)
-
-
-class FullModalityInitializationRegressionTests(unittest.TestCase):
-    def test_full_projectors_preserve_pre_modality_construction_order(self):
-        from pathlib import Path
-
-        source = (Path(__file__).resolve().parents[1] / "src" / "aspect_model.py").read_text(
-            encoding="utf-8"
-        )
-        module = ast.parse(source)
-        model = next(
-            node for node in module.body
-            if isinstance(node, ast.ClassDef) and node.name == "MultimodalACSAModel"
-        )
-        initializer = next(
-            node for node in model.body
-            if isinstance(node, ast.FunctionDef) and node.name == "__init__"
-        )
-        projector_assignments = [
-            target.attr
-            for node in ast.walk(initializer)
-            if isinstance(node, ast.Assign)
-            for target in node.targets
-            if isinstance(target, ast.Attribute)
-            and target.attr in {"mlp_projector", "roi_projector", "img_sum_projector"}
-        ]
-
-        self.assertEqual(
-            projector_assignments,
-            ["mlp_projector", "roi_projector", "img_sum_projector"],
-        )

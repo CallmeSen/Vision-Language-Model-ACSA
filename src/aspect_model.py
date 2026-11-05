@@ -4,9 +4,9 @@ Multimodal ACSA model — encode-once, aspect-loop architecture.
 Key design:
   - Encode comment, images, ROIs only ONCE per forward pass.
   - Loop over 6 aspects with shared retrieval/fusion/decoder modules.
-  - Per-aspect sequence: [ASP_a | TXT_EVI_a | IMG_EVI_a | ROI_EVI_a | FUSE_a]
-  - Shared LLM decoder processes each 5-token sequence independently.
-  - Final output: logits [B, 6, 4].
+  - Contextually encode the full review with Qwen before aspect retrieval.
+  - For each aspect, retrieve text/image/ROI/patch evidence, fuse it, then
+    decode a short five-token sequence with the shared Qwen.
 """
 
 import torch
@@ -76,18 +76,15 @@ class MultimodalACSAModel(nn.Module):
     Encode-once ACSA model with aspect-guided retrieval and gated fusion.
 
     Processing pipeline per forward pass:
-      1. Encode text  (frozen embed_tokens)
-      2. Encode images via SigLIP → MLP → patch tokens + image summaries
-      3. Encode ROIs via raw PIL crop → SigLIP processor → shared vision backbone
+      1. Encode the full review with Qwen (or static token embeddings for ablation).
+      2. Encode images via SigLIP → MLP → patch tokens + image summaries.
+      3. Encode ROIs via raw PIL crop → SigLIP processor → shared vision backbone.
       4. For each aspect a (shared modules):
-           a. Retrieve text evidence via TextRetriever
-           b. Retrieve image evidence via ImageRetriever (image summaries)
-           c. Retrieve patch evidence via PatchRetriever (fine-grained patches)
-           d. Retrieve ROI evidence via RoiRetriever
-           e. Fuse via GatedFusion
-           f. Build 5-token sequence → shared LLM decoder → classification head
-           g. Auxiliary presence head for aspect-absent detection
-      5. Stack 6 aspect logits → CrossEntropy loss + auxiliary presence loss
+           a. Retrieve contextual text evidence via TextRetriever
+           b. Retrieve image, patch, and ROI evidence
+           c. Fuse evidence and build a five-token aspect sequence
+           d. Run the shared Qwen decoder and classification heads
+      5. Stack six aspect logits → classification + auxiliary presence loss
     """
 
     def __init__(
@@ -99,6 +96,7 @@ class MultimodalACSAModel(nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         loss_config: Optional[Dict[str, Any]] = None,
         modalities=FULL_MODALITIES,
+        text_encoder_mode: str = "contextual",
     ):
         super().__init__()
         self.llm_name = llm_name
@@ -106,6 +104,11 @@ class MultimodalACSAModel(nn.Module):
         self.use_lora = use_lora
         self.device = device
         self.dtype = dtype
+        if text_encoder_mode not in {"embedding", "contextual"}:
+            raise ValueError(
+                "text_encoder_mode must be 'embedding' or 'contextual'"
+            )
+        self.text_encoder_mode = text_encoder_mode
         self.num_aspects = NUM_ASPECTS
         self.modality_config = resolve_modality_config(modalities)
         self.active_modalities = frozenset(self.modality_config["enabled"])
@@ -202,6 +205,21 @@ class MultimodalACSAModel(nn.Module):
     def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self._get_embed_layer()(input_ids)
 
+    def _encode_text(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode a review as static embeddings or contextual Qwen states."""
+        if self.text_encoder_mode == "embedding":
+            return self._embed_tokens(input_ids)
+        outputs = self.llm(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+        )
+        return outputs.last_hidden_state
+
     def _get_img_mask(self, explicit_mask: torch.Tensor = None) -> torch.Tensor:
         """Return [B, M] mask: 1 for real images, 0 for padded.
         Uses explicit mask from dataset when available."""
@@ -259,7 +277,7 @@ class MultimodalACSAModel(nn.Module):
         roi_mask = None
 
         if "text" in self.active_modalities:
-            H_txt = self._embed_tokens(input_ids)  # [B, L_txt, D_h]
+            H_txt = self._encode_text(input_ids, attention_mask)
 
         if self.active_modalities.intersection({"image", "patch"}):
             # Full-image SigLIP is only required for image summaries or patches.
