@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.cuda.amp import autocast, GradScaler
+from torch.amp import GradScaler
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 from tqdm import tqdm
@@ -20,6 +20,7 @@ from src.metrics import (
     SELECTION_METRIC,
     checkpoint_selection_score,
     compute_multiaspect_metrics,
+    reshape_sample_major,
 )
 
 from src.config import (
@@ -87,12 +88,26 @@ def parse_args():
     parser.add_argument("--aux_loss_weight", type=float, default=AUX_LOSS_WEIGHT)
     parser.add_argument("--allow_legacy_resume", action="store_true")
     parser.add_argument(
+        "--gradient_checkpointing",
+        action="store_true",
+        help="Enable gradient checkpointing on the LLM backbone to reduce VRAM usage (recommended on T4/L4 GPUs).",
+    )
+    parser.add_argument(
         "--modalities",
         type=str,
         default="full",
         help="Approved modality preset: text,patch; text,image,patch; text,roi; image,patch,roi; or full.",
     )
     return parser.parse_args()
+
+
+def resolve_amp_dtype(device: torch.device) -> torch.dtype:
+    """Select bfloat16 on Ampere+ GPUs (L4/A100/H100), float16 on Turing (T4), float32 on CPU."""
+    if device.type != "cuda":
+        return torch.float32
+    if torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
 
 
 def count_expanded_sentiment_targets(aspect_labels):
@@ -287,8 +302,11 @@ def train_epoch(
     tokenizer,
     gradient_accumulation: int,
     device: torch.device,
+    amp_dtype: torch.dtype = None,
 ) -> float:
     """Train for one epoch. Returns average loss."""
+    if amp_dtype is None:
+        amp_dtype = resolve_amp_dtype(device)
     model.train()
     model.reset_roi_telemetry()
     dataset_telemetry = get_dataset_roi_coverage(dataloader)
@@ -313,7 +331,11 @@ def train_epoch(
         attention_mask = encodings["attention_mask"].to(device)
         roi_data = batch["roi_data"]
 
-        with autocast(dtype=torch.bfloat16):
+        with torch.amp.autocast(
+            device_type=device.type,
+            dtype=amp_dtype,
+            enabled=device.type == "cuda",
+        ):
             outputs = model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -357,8 +379,11 @@ def eval_epoch(
     dataloader: DataLoader,
     tokenizer,
     device: torch.device,
+    amp_dtype: torch.dtype = None,
 ) -> dict:
     """Evaluate the model on a dev/test set with overall and per-aspect metrics."""
+    if amp_dtype is None:
+        amp_dtype = resolve_amp_dtype(device)
     model.eval()
     model.reset_roi_telemetry()
     dataset_telemetry = get_dataset_roi_coverage(dataloader)
@@ -386,9 +411,9 @@ def eval_epoch(
             attention_mask = encodings["attention_mask"].to(device)
             roi_data = batch["roi_data"]
 
-            with torch.autocast(
+            with torch.amp.autocast(
                 device_type=device.type,
-                dtype=torch.bfloat16,
+                dtype=amp_dtype,
                 enabled=device.type == "cuda",
             ):
                 outputs = model(
@@ -439,11 +464,14 @@ def test_epoch(
     dataloader: DataLoader,
     tokenizer,
     device: torch.device,
+    amp_dtype: torch.dtype = None,
 ) -> dict:
     """
     Evaluate on test set and collect per-sample predictions.
     Returns dict with metrics + list of per-sample predictions.
     """
+    if amp_dtype is None:
+        amp_dtype = resolve_amp_dtype(device)
     model.eval()
     model.reset_roi_telemetry()
     dataset_telemetry = get_dataset_roi_coverage(dataloader)
@@ -475,9 +503,9 @@ def test_epoch(
             attention_mask = encodings["attention_mask"].to(device)
             roi_data = batch["roi_data"]
 
-            with torch.autocast(
+            with torch.amp.autocast(
                 device_type=device.type,
-                dtype=torch.bfloat16,
+                dtype=amp_dtype,
                 enabled=device.type == "cuda",
             ):
                 outputs = model(
@@ -687,13 +715,25 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
         **loader_kwargs,
     )
 
+    amp_dtype = resolve_amp_dtype(device)
+    print(f"AMP dtype: {amp_dtype}")
+
     print("Initializing model (downloading base models if needed)...")
     model = MultimodalACSAModel(
         use_lora=args.use_lora,
+        dtype=amp_dtype,
         loss_config=loss_config,
         modalities=modality_config["enabled"],
         text_encoder_mode=args.text_encoder_mode,
     )
+    if args.gradient_checkpointing:
+        if hasattr(model.llm, "gradient_checkpointing_enable"):
+            model.llm.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+        if hasattr(model.llm, "enable_input_require_grads"):
+            model.llm.enable_input_require_grads()
+        print("Gradient checkpointing enabled on LLM backbone.")
     model.to(device)
 
     params = model.get_trainable_params()
@@ -707,7 +747,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
     )
     num_training_steps = len(train_loader) // args.gradient_accumulation * args.max_epochs
     scheduler = build_scheduler(optimizer, num_training_steps, args.warmup_ratio)
-    scaler = GradScaler()
+    scaler = GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     start_epoch = 0
     best_f1 = -1.0
@@ -754,8 +794,70 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
 
     patience_counter = 0
     best_eval_results = None
+    best_epoch_num = None
     all_epoch_results = []  # for train_result.json
+    train_result_path = output_dir / "train_result.json"
+    dev_result_path = output_dir / "dev_result.json"
 
+    if start_epoch > 0 and train_result_path.exists():
+        try:
+            with open(train_result_path, "r", encoding="utf-8") as f:
+                prior_train_result = json.load(f)
+            prior_epochs = prior_train_result.get("epochs", [])
+            all_epoch_results = [r for r in prior_epochs if r.get("epoch", 0) <= start_epoch]
+        except (OSError, json.JSONDecodeError):
+            all_epoch_results = []
+
+    def _save_train_result():
+        train_result = {
+            "best_f1": best_f1,
+            "best_mean_aspect_macro_f1": best_f1,
+            "selection_metric": SELECTION_METRIC,
+            "text_encoder_mode": args.text_encoder_mode,
+            "epochs": all_epoch_results,
+            "train_roi_coverage": (
+                all_epoch_results[-1]["train_roi_coverage"] if all_epoch_results else zero_roi_telemetry()
+            ),
+            "dev_roi_coverage": (
+                all_epoch_results[-1]["dev_roi_coverage"] if all_epoch_results else zero_roi_telemetry()
+            ),
+        }
+        train_result.update(build_result_metadata(
+            loss_config,
+            train_result["dev_roi_coverage"],
+            modality_config,
+        ))
+        with open(train_result_path, "w", encoding="utf-8") as f:
+            json.dump(train_result, f, indent=2, ensure_ascii=False)
+
+    def _save_dev_result(eval_res, epoch_num):
+        dev_result = {
+            "best_f1": best_f1,
+            "best_mean_aspect_macro_f1": best_f1,
+            "selection_metric": SELECTION_METRIC,
+            "text_encoder_mode": args.text_encoder_mode,
+            "best_epoch": epoch_num,
+            "dev_loss": eval_res["loss"],
+            "dev_f1_macro": eval_res["overall_f1_macro"],
+            "dev_pooled_macro_f1": eval_res["pooled_macro_f1"],
+            "dev_mean_aspect_macro_f1": eval_res["mean_aspect_macro_f1"],
+            "dev_f1_weighted": eval_res["overall_f1_weighted"],
+            "dev_precision": eval_res["overall_precision"],
+            "dev_recall": eval_res["overall_recall"],
+            "dev_accuracy": eval_res["overall_accuracy"],
+            "roi_coverage": eval_res["roi_coverage"],
+            "per_aspect": eval_res["per_aspect"],
+            "per_aspect_per_class_f1": eval_res["per_aspect_per_class_f1"],
+        }
+        dev_result.update(build_result_metadata(
+            loss_config,
+            eval_res["roi_coverage"],
+            modality_config,
+        ))
+        with open(dev_result_path, "w", encoding="utf-8") as f:
+            json.dump(dev_result, f, indent=2, ensure_ascii=False)
+
+    last_eval_results = None
     for epoch in range(start_epoch, args.max_epochs):
         print(f"\nEpoch {epoch + 1}/{args.max_epochs}")
 
@@ -768,6 +870,7 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
             tokenizer=tokenizer,
             gradient_accumulation=args.gradient_accumulation,
             device=device,
+            amp_dtype=amp_dtype,
         )
         print(f"Train Loss: {train_loss:.4f}")
         print_roi_coverage("Train", model.last_roi_coverage)
@@ -777,7 +880,9 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
             dataloader=dev_loader,
             tokenizer=tokenizer,
             device=device,
+            amp_dtype=amp_dtype,
         )
+        last_eval_results = eval_results
         print(f"Dev Loss: {eval_results['loss']:.4f}")
         print(
             f"Dev pooled macro-F1: {eval_results['pooled_macro_f1']:.4f}  "
@@ -793,47 +898,6 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
                   f"P={metrics['precision']:.4f}  "
                   f"R={metrics['recall']:.4f}  "
                   f"Acc={metrics['accuracy']:.4f}")
-
-        current_f1 = checkpoint_selection_score(eval_results)
-        if current_f1 > best_f1:
-            best_f1 = current_f1
-            best_eval_results = eval_results
-            patience_counter = 0
-            print(
-                f"*** New best {SELECTION_METRIC}: {best_f1:.4f} "
-                f"(pooled={eval_results['pooled_macro_f1']:.4f}) ***"
-            )
-
-            save_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                epoch=epoch,
-                best_f1=best_f1,
-                path=str(output_dir / "best_checkpoint.pt"),
-                loss_config=loss_config,
-                modality_config=modality_config,
-                text_encoder_mode=args.text_encoder_mode,
-            )
-        else:
-            patience_counter += 1
-            print(f"No improvement. Patience: {patience_counter}/{args.early_stopping_patience}")
-
-        if patience_counter >= args.early_stopping_patience:
-            print(f"Early stopping at epoch {epoch + 1}")
-            break
-
-        save_checkpoint(
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            epoch=epoch,
-            best_f1=best_f1,
-            path=str(output_dir / "last_checkpoint.pt"),
-            loss_config=loss_config,
-            modality_config=modality_config,
-            text_encoder_mode=args.text_encoder_mode,
-        )
 
         # Record per-epoch results for train_result.json (no per_sample_predictions)
         epoch_record = {
@@ -854,67 +918,65 @@ def train(args, tokenizer, device: torch.device, output_dir: Path):
         }
         all_epoch_results.append(epoch_record)
 
+        current_f1 = checkpoint_selection_score(eval_results)
+        if current_f1 > best_f1:
+            best_f1 = current_f1
+            best_eval_results = eval_results
+            best_epoch_num = epoch + 1
+            patience_counter = 0
+            print(
+                f"*** New best {SELECTION_METRIC}: {best_f1:.4f} "
+                f"(pooled={eval_results['pooled_macro_f1']:.4f}) ***"
+            )
+
+            save_checkpoint(
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                epoch=epoch,
+                best_f1=best_f1,
+                path=str(output_dir / "best_checkpoint.pt"),
+                loss_config=loss_config,
+                modality_config=modality_config,
+                text_encoder_mode=args.text_encoder_mode,
+            )
+            _save_dev_result(best_eval_results, best_epoch_num)
+        else:
+            patience_counter += 1
+            print(f"No improvement. Patience: {patience_counter}/{args.early_stopping_patience}")
+
+        save_checkpoint(
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            epoch=epoch,
+            best_f1=best_f1,
+            path=str(output_dir / "last_checkpoint.pt"),
+            loss_config=loss_config,
+            modality_config=modality_config,
+            text_encoder_mode=args.text_encoder_mode,
+        )
+        _save_train_result()
+
+        if patience_counter >= args.early_stopping_patience:
+            print(f"Early stopping at epoch {epoch + 1}")
+            break
+
     print(f"\nBest mean-aspect macro-F1: {best_f1:.4f}")
 
     # ── Save train_result.json (per-epoch dev metrics, no per_sample_predictions) ──
-    train_result = {
-        "best_f1": best_f1,
-        "best_mean_aspect_macro_f1": best_f1,
-        "selection_metric": SELECTION_METRIC,
-        "text_encoder_mode": args.text_encoder_mode,
-        "epochs": all_epoch_results,
-        "train_roi_coverage": (
-            all_epoch_results[-1]["train_roi_coverage"] if all_epoch_results else zero_roi_telemetry()
-        ),
-        "dev_roi_coverage": (
-            all_epoch_results[-1]["dev_roi_coverage"] if all_epoch_results else zero_roi_telemetry()
-        ),
-    }
-    train_result.update(build_result_metadata(
-        loss_config,
-        train_result["dev_roi_coverage"],
-        modality_config,
-    ))
-    train_result_path = output_dir / "train_result.json"
-    with open(train_result_path, "w", encoding="utf-8") as f:
-        json.dump(train_result, f, indent=2, ensure_ascii=False)
+    _save_train_result()
     print(f"Per-epoch results saved to {train_result_path}")
 
     # ── Save dev_result.json (best model on dev set, no per_sample_predictions) ───
-    dev_result = {
-        "best_f1": best_f1,
-        "best_mean_aspect_macro_f1": best_f1,
-        "selection_metric": SELECTION_METRIC,
-        "text_encoder_mode": args.text_encoder_mode,
-        "best_epoch": next(
-            (
-                r["epoch"]
-                for r in reversed(all_epoch_results)
-                if r["dev_mean_aspect_macro_f1"] == best_f1
-            ),
-            None,
-        ),
-        "dev_loss": best_eval_results["loss"],
-        "dev_f1_macro": best_eval_results["overall_f1_macro"],
-        "dev_pooled_macro_f1": best_eval_results["pooled_macro_f1"],
-        "dev_mean_aspect_macro_f1": best_eval_results["mean_aspect_macro_f1"],
-        "dev_f1_weighted": best_eval_results["overall_f1_weighted"],
-        "dev_precision": best_eval_results["overall_precision"],
-        "dev_recall": best_eval_results["overall_recall"],
-        "dev_accuracy": best_eval_results["overall_accuracy"],
-        "roi_coverage": best_eval_results["roi_coverage"],
-        "per_aspect": best_eval_results["per_aspect"],
-        "per_aspect_per_class_f1": best_eval_results["per_aspect_per_class_f1"],
-    }
-    dev_result.update(build_result_metadata(
-        loss_config,
-        best_eval_results["roi_coverage"],
-        modality_config,
-    ))
-    dev_result_path = output_dir / "dev_result.json"
-    with open(dev_result_path, "w", encoding="utf-8") as f:
-        json.dump(dev_result, f, indent=2, ensure_ascii=False)
-    print(f"Best dev results saved to {dev_result_path}")
+    if best_eval_results is not None:
+        _save_dev_result(best_eval_results, best_epoch_num)
+        print(f"Best dev results saved to {dev_result_path}")
+    elif not dev_result_path.exists() and last_eval_results is not None:
+        _save_dev_result(last_eval_results, all_epoch_results[-1]["epoch"] if all_epoch_results else None)
+        print(f"Dev results saved to {dev_result_path}")
+    elif dev_result_path.exists():
+        print(f"Kept existing best dev results at {dev_result_path}")
 
 
     del model, optimizer, scheduler, scaler
@@ -986,8 +1048,10 @@ def main():
             if not loss_configs_match_for_resume(checkpoint_loss_config, loss_config):
                 raise ValueError("Checkpoint loss_config does not match requested loss configuration.")
 
+        amp_dtype = resolve_amp_dtype(device)
         model = MultimodalACSAModel(
             use_lora=args.use_lora,
+            dtype=amp_dtype,
             loss_config=loss_config,
             modalities=modality_config["enabled"],
             text_encoder_mode=args.text_encoder_mode,
@@ -1009,6 +1073,7 @@ def main():
             dataloader=test_loader,
             tokenizer=tokenizer,
             device=device,
+            amp_dtype=amp_dtype,
         )
 
         print(f"\nTest Loss: {test_results['loss']:.4f}")
