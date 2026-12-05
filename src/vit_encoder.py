@@ -159,9 +159,8 @@ class SigLIPEncoder(nn.Module):
 
             P = valid_patches.size(1)
             D = valid_patches.size(-1)
-            out_dtype = valid_patches.dtype
-            patches_full = torch.zeros(B * M, P, D, device=device, dtype=out_dtype)
-            summaries_full = torch.zeros(B * M, D, device=device, dtype=out_dtype)
+            patches_full = torch.zeros(B * M, P, D, device=device, dtype=valid_patches.dtype)
+            summaries_full = torch.zeros(B * M, D, device=device, dtype=valid_summaries.dtype)
             patches_full[valid_flat] = valid_patches
             summaries_full[valid_flat] = valid_summaries
         else:

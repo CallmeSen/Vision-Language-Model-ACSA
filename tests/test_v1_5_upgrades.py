@@ -201,6 +201,27 @@ class V15UpgradesTests(unittest.TestCase):
         self.assertEqual(roi_lbls[0, 0, 1].item(), 1)  # public_area
         self.assertEqual(roi_lbls[0, 1, 1].item(), 0)  # facilities
 
+    def test_siglip_forward_handles_mixed_fp32_patches_and_bf16_pooler(self):
+        class _MixedDtypeVision(nn.Module):
+            def forward(self, x):
+                n = x.size(0)
+                return _FakeVisionOut(
+                    last_hidden_state=torch.ones(n, 729, 32, dtype=torch.float32),
+                    pooler_output=torch.ones(n, 32, dtype=torch.bfloat16),
+                )
+
+        backbone = _FakeSigLIP(hidden_size=32)
+        backbone.vision_model = _MixedDtypeVision()
+        with (
+            patch("transformers.AutoProcessor.from_pretrained", return_value=_FakeProcessor()),
+            patch("transformers.AutoModel.from_pretrained", return_value=backbone),
+        ):
+            enc = SigLIPEncoder(model_name="fake-siglip384", image_size=384, unfreeze_last_layers=0)
+
+        patches, summaries = enc(torch.ones(1, 2, 3, 384, 384), image_mask=torch.tensor([[1.0, 0.0]]))
+        self.assertEqual(patches.dtype, torch.float32)
+        self.assertEqual(summaries.dtype, torch.bfloat16)
+
     def test_horizontal_flip_mirrors_roi_boxes_accurately(self):
         boxes_512 = [[100.0, 20.0, 220.0, 80.0]]
         self.assertEqual(_flip_roi_boxes_horizontally(boxes_512), [[292.0, 20.0, 412.0, 80.0]])
