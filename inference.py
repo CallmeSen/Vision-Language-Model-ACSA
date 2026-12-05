@@ -11,6 +11,7 @@ from src.config import (
     MAX_IMAGES, DATA_DIR, OUTPUT_DIR,
 )
 from src.aspect_model import MultimodalACSAModel
+from src.calibration import apply_logit_calibration
 from transformers import AutoTokenizer, AutoProcessor
 
 
@@ -63,22 +64,27 @@ def load_model(checkpoint_path: Optional[str], device: str = "cuda") -> Multimod
         loss_config=checkpoint_state.get("loss_config"),
         modalities=modality_config["enabled"],
         text_encoder_mode=checkpoint_state.get("text_encoder_mode", "embedding"),
+        vision_unfreeze_layers=int(checkpoint_state.get("vision_unfreeze_layers", 2)),
+        dropout=float(checkpoint_state.get("dropout", 0.2)),
     ).to(device)
     load_model_weights(model, str(ckpt), device=device)
+    model.calibration_bias = checkpoint_state.get("calibration_bias")
     print(f"Loaded weights from {ckpt}")
     return model
 
 
-def _load_pil_image(image_path: str, size: int) -> Image.Image:
+def _load_pil_image(image_path: str, size: Optional[int] = None) -> Image.Image:
     with Image.open(image_path) as image:
-        return image.convert("RGB").resize(
-            (size, size), resample=Image.Resampling.LANCZOS
-        )
+        rgb = image.convert("RGB")
+        if size is not None:
+            return rgb.resize((size, size), resample=Image.Resampling.LANCZOS)
+        return rgb
 
 
-def _encode_pil_image(image: Image.Image) -> torch.Tensor:
+def _encode_pil_image(image: Image.Image, size: int = IMAGE_SIZE) -> torch.Tensor:
     processor = _get_siglip_processor()
-    inputs = processor(images=image, return_tensors="pt")
+    resized = image.resize((size, size), resample=Image.Resampling.LANCZOS)
+    inputs = processor(images=resized, return_tensors="pt")
     return inputs["pixel_values"][0]
 
 
@@ -87,7 +93,7 @@ def preprocess_image(
     size: int = IMAGE_SIZE,
 ) -> torch.Tensor:
     """Return one resized image normalized by the SigLIP processor."""
-    return _encode_pil_image(_load_pil_image(image_path, size))
+    return _encode_pil_image(_load_pil_image(image_path, size=None), size=size)
 
 
 def _prepare_image_inputs(
@@ -95,7 +101,7 @@ def _prepare_image_inputs(
     max_images: int = MAX_IMAGES,
     size: int = IMAGE_SIZE,
 ):
-    """Return padded pixel values, a real-image mask, and ROI source images."""
+    """Return padded pixel values, a real-image mask, and native-res ROI source images."""
     pixel_values = []
     raw_images = []
     image_mask = torch.zeros(max_images, dtype=torch.float32)
@@ -105,8 +111,8 @@ def _prepare_image_inputs(
             raw_images.append(None)
             continue
         try:
-            image = _load_pil_image(image_paths[image_idx], size)
-            pixel_values.append(_encode_pil_image(image))
+            image = _load_pil_image(image_paths[image_idx], size=None)
+            pixel_values.append(_encode_pil_image(image, size=size))
             raw_images.append(image)
             image_mask[image_idx] = 1.0
         except Exception:
@@ -173,6 +179,10 @@ def predict_all_aspects(
             image_mask=image_mask,
             raw_images=[raw_images],
         )
+
+    calibration_bias = getattr(model, "calibration_bias", None)
+    if calibration_bias is not None:
+        logits = apply_logit_calibration(logits, calibration_bias)
 
     results = {}
     for asp_idx, aspect_name in enumerate(ASPECT_LABELS):
@@ -242,6 +252,9 @@ def predict_batch(
                 raw_images=raw_images,
             )
 
+        calibration_bias = getattr(model, "calibration_bias", None)
+        if calibration_bias is not None:
+            logits = apply_logit_calibration(logits, calibration_bias)
         logits_per_sample = logits.reshape(B, NUM_ASPECTS, -1)
 
         for b, comment in enumerate(batch_comments):

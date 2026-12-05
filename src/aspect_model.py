@@ -1,44 +1,46 @@
-"""
-Multimodal ACSA model — encode-once, aspect-loop architecture.
-
-Key design:
-  - Encode comment, images, ROIs only ONCE per forward pass.
-  - Loop over 6 aspects with shared retrieval/fusion/decoder modules.
-  - Contextually encode the full review with Qwen before aspect retrieval.
-  - For each aspect, retrieve text/image/ROI/patch evidence, fuse it, then
-    decode a short five-token sequence with the shared Qwen.
-"""
+import math
+from typing import Any, Dict, List, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Dict, List, Any, Tuple, Optional
 from transformers import AutoModel, AutoTokenizer
 
-from src.config import (
-    LLM_NAME, VIT_NAME,
-    LLM_HIDDEN, VIT_HIDDEN,
-    LORA_R, LORA_ALPHA, LORA_TARGET_MODULES,
-    NUM_ASPECTS,
-    MAX_PATCH_TOKENS_PER_IMAGE,
-    MAX_ROI_TOKENS_PER_IMAGE,
-    PATCH_RETRIEVER_HEADS,
-    AUX_LOSS_WEIGHT,
-)
-from src.losses import focal_cross_entropy
-from src.vit_encoder import SigLIPEncoder
-from src.projector_layer import MLPProjector, RoIProjector
+import src.config as _cfg
+from src.aspect_sequence import build_aspect_sequence
 from src.attention import (
     AspectQuery,
-    TextRetriever,
-    ImageRetriever,
-    RoiRetriever,
-    PatchRetriever,
     GatedFusion,
+    ImageRetriever,
+    PatchRetriever,
+    RoiRetriever,
+    TextRetriever,
 )
-from src.aspect_sequence import build_aspect_sequence
+from src.config import (
+    AUX_LOSS_WEIGHT,
+    LLM_HIDDEN,
+    LLM_NAME,
+    LORA_ALPHA,
+    LORA_R,
+    LORA_TARGET_MODULES,
+    MAX_PATCH_TOKENS_PER_IMAGE,
+    MAX_ROI_TOKENS_PER_IMAGE,
+    NUM_ASPECTS,
+    PATCH_RETRIEVER_HEADS,
+    VIT_HIDDEN,
+    VIT_NAME,
+)
+from src.losses import focal_cross_entropy
 from src.modalities import FULL_MODALITIES, resolve_modality_config
+from src.projector_layer import MLPProjector, RoIProjector
+from src.vit_encoder import SigLIPEncoder
 
+DROPOUT = getattr(_cfg, "DROPOUT", 0.2)
+LORA_DROPOUT = getattr(_cfg, "LORA_DROPOUT", 0.1)
+LABEL_SMOOTHING = getattr(_cfg, "LABEL_SMOOTHING", 0.05)
+IMG_ASPECT_LOSS_WEIGHT = getattr(_cfg, "IMG_ASPECT_LOSS_WEIGHT", 0.2)
+VISION_UNFREEZE_LAYERS = getattr(_cfg, "VISION_UNFREEZE_LAYERS", 2)
+PATCH_GRID_SIZE = getattr(_cfg, "PATCH_GRID_SIZE", 6)
 
 _ROI_TELEMETRY_ZERO = {
     "image_references": 0,
@@ -55,37 +57,28 @@ _ROI_TELEMETRY_ZERO = {
 
 
 class ClassificationHead(nn.Module):
-    """Shared classification head — used by both legacy and ACSA models."""
-
-    def __init__(self, d_h: int = LLM_HIDDEN, num_classes: int = 4):
+    def __init__(
+        self,
+        d_h: int = LLM_HIDDEN,
+        num_classes: int = 4,
+        dropout: float = DROPOUT,
+    ):
         super().__init__()
         self.norm = nn.LayerNorm(d_h)
+        self.drop1 = nn.Dropout(dropout)
         self.fc1 = nn.Linear(d_h, d_h)
         self.act = nn.GELU()
+        self.drop2 = nn.Dropout(dropout)
         self.fc2 = nn.Linear(d_h, num_classes)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
-        h = self.norm(h)
-        h = self.fc1(h)
-        h = self.act(h)
+        h = self.drop1(self.norm(h))
+        h = self.drop2(self.act(self.fc1(h)))
         return self.fc2(h)
 
 
 class MultimodalACSAModel(nn.Module):
-    """
-    Encode-once ACSA model with aspect-guided retrieval and gated fusion.
-
-    Processing pipeline per forward pass:
-      1. Encode the full review with Qwen (or static token embeddings for ablation).
-      2. Encode images via SigLIP → MLP → patch tokens + image summaries.
-      3. Encode ROIs via raw PIL crop → SigLIP processor → shared vision backbone.
-      4. For each aspect a (shared modules):
-           a. Retrieve contextual text evidence via TextRetriever
-           b. Retrieve image, patch, and ROI evidence
-           c. Fuse evidence and build a five-token aspect sequence
-           d. Run the shared Qwen decoder and classification heads
-      5. Stack six aspect logits → classification + auxiliary presence loss
-    """
+    """VLM-ACSA v1.5 (Vision-Hardened + Regularized Contextual Aspect-Loop)."""
 
     def __init__(
         self,
@@ -97,6 +90,8 @@ class MultimodalACSAModel(nn.Module):
         loss_config: Optional[Dict[str, Any]] = None,
         modalities=FULL_MODALITIES,
         text_encoder_mode: str = "contextual",
+        vision_unfreeze_layers: int = VISION_UNFREEZE_LAYERS,
+        dropout: float = DROPOUT,
     ):
         super().__init__()
         self.llm_name = llm_name
@@ -104,6 +99,8 @@ class MultimodalACSAModel(nn.Module):
         self.use_lora = use_lora
         self.device = device
         self.dtype = dtype
+        self.vision_unfreeze_layers = max(0, int(vision_unfreeze_layers))
+        self.dropout = float(dropout)
         if text_encoder_mode not in {"embedding", "contextual"}:
             raise ValueError(
                 "text_encoder_mode must be 'embedding' or 'contextual'"
@@ -116,26 +113,36 @@ class MultimodalACSAModel(nn.Module):
             "type": "ce",
             "gamma": 0.0,
             "alpha": None,
+            "label_smoothing": 0.0,
             "aux_loss_weight": AUX_LOSS_WEIGHT,
+            "img_aspect_loss_weight": IMG_ASPECT_LOSS_WEIGHT,
         }
         self.loss_config = {**default_loss_config, **(loss_config or {})}
 
-        # ── Frozen LLM backbone ────────────────────────────────────────────────
-        self.llm = AutoModel.from_pretrained(
-            llm_name,
-            torch_dtype=dtype,
-            trust_remote_code=True,
-        )
+        try:
+            self.llm = AutoModel.from_pretrained(
+                llm_name,
+                dtype=dtype,
+                trust_remote_code=True,
+            )
+        except TypeError:
+            self.llm = AutoModel.from_pretrained(
+                llm_name,
+                torch_dtype=dtype,
+                trust_remote_code=True,
+            )
+
         if use_lora:
             from peft import LoraConfig, get_peft_model
+
             lora_config = LoraConfig(
                 r=LORA_R,
                 lora_alpha=LORA_ALPHA,
+                lora_dropout=LORA_DROPOUT,
                 target_modules=LORA_TARGET_MODULES,
                 task_type="FEATURE_EXTRACTION",
             )
             self.llm = get_peft_model(self.llm, lora_config)
-            # LoRA params are trainable by default; leave them as-is.
         else:
             for param in self.llm.parameters():
                 param.requires_grad = False
@@ -143,47 +150,59 @@ class MultimodalACSAModel(nn.Module):
         self.tokenizer = AutoTokenizer.from_pretrained(llm_name, trust_remote_code=True)
         self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        # ── Frozen vision backbone ──────────────────────────────────────────────
+        vit_hidden = VIT_HIDDEN
         if self.active_modalities.intersection({"image", "patch", "roi"}):
-            self.siglip = SigLIPEncoder(model_name=vit_name)
-            for param in self.siglip.parameters():
-                param.requires_grad = False
-            self.siglip.eval()
+            self.siglip = SigLIPEncoder(
+                model_name=vit_name,
+                unfreeze_last_layers=self.vision_unfreeze_layers,
+            )
+            vit_hidden = self.siglip.hidden_size
 
-        # ── Projectors ──────────────────────────────────────────────────────────
         if "patch" in self.active_modalities:
-            self.mlp_projector = MLPProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
-        if "roi" in self.active_modalities:
-            self.roi_projector = RoIProjector(d_v=VIT_HIDDEN, d_h=LLM_HIDDEN)
-        if "image" in self.active_modalities:
-            self.img_sum_projector = nn.Linear(VIT_HIDDEN, LLM_HIDDEN)
-
-        # ── Aspect query table ──────────────────────────────────────────────────
-        self.aspect_queries = AspectQuery(d_h=LLM_HIDDEN, num_aspects=NUM_ASPECTS)
-
-        # ── Retrieval modules ────────────────────────────────────────────────────
-        if "text" in self.active_modalities:
-            self.text_retriever = TextRetriever(d_h=LLM_HIDDEN)
-        if "image" in self.active_modalities:
-            self.img_retriever = ImageRetriever(d_h=LLM_HIDDEN)
-        if "patch" in self.active_modalities:
-            self.patch_retriever = PatchRetriever(
-                d_h=LLM_HIDDEN, num_heads=PATCH_RETRIEVER_HEADS
+            self.mlp_projector = MLPProjector(
+                d_v=vit_hidden, d_h=LLM_HIDDEN, dropout=self.dropout
             )
         if "roi" in self.active_modalities:
-            self.roi_retriever = RoiRetriever(d_h=LLM_HIDDEN)
+            self.roi_projector = RoIProjector(
+                d_v=vit_hidden, d_h=LLM_HIDDEN, dropout=self.dropout
+            )
+        if "image" in self.active_modalities:
+            self.img_sum_projector = nn.Linear(vit_hidden, LLM_HIDDEN)
+            self.img_sum_drop = nn.Dropout(self.dropout)
 
-        # ── Fusion ───────────────────────────────────────────────────────────────
-        self.gated_fusion = GatedFusion(d_h=LLM_HIDDEN)
+        if self.active_modalities.intersection({"image", "patch"}):
+            self.img_aspect_head = nn.Sequential(
+                nn.LayerNorm(vit_hidden),
+                nn.Dropout(self.dropout),
+                nn.Linear(vit_hidden, 256),
+                nn.GELU(),
+                nn.Dropout(self.dropout),
+                nn.Linear(256, NUM_ASPECTS),
+            )
 
-        # ── Classification head ─────────────────────────────────────────────────
-        self.head = ClassificationHead(d_h=LLM_HIDDEN)
+        self.aspect_queries = AspectQuery(d_h=LLM_HIDDEN, num_aspects=NUM_ASPECTS)
 
-        # ── Auxiliary presence head (Bug 9) ─────────────────────────────────────
+        if "text" in self.active_modalities:
+            self.text_retriever = TextRetriever(d_h=LLM_HIDDEN, dropout=self.dropout)
+        if "image" in self.active_modalities:
+            self.img_retriever = ImageRetriever(d_h=LLM_HIDDEN, dropout=self.dropout)
+        if "patch" in self.active_modalities:
+            self.patch_retriever = PatchRetriever(
+                d_h=LLM_HIDDEN, num_heads=PATCH_RETRIEVER_HEADS, dropout=self.dropout
+            )
+        if "roi" in self.active_modalities:
+            self.roi_retriever = RoiRetriever(d_h=LLM_HIDDEN, dropout=self.dropout)
+
+        self.gated_fusion = GatedFusion(d_h=LLM_HIDDEN, dropout=self.dropout)
+
+        self.head = ClassificationHead(d_h=LLM_HIDDEN, dropout=self.dropout)
+
         self.presence_head = nn.Sequential(
             nn.LayerNorm(LLM_HIDDEN),
+            nn.Dropout(self.dropout),
             nn.Linear(LLM_HIDDEN, 256),
             nn.GELU(),
+            nn.Dropout(self.dropout),
             nn.Linear(256, 1),
         )
 
@@ -192,8 +211,6 @@ class MultimodalACSAModel(nn.Module):
     @property
     def model_device(self) -> torch.device:
         return self._dummy.device
-
-    # ── Helpers ─────────────────────────────────────────────────────────────────
 
     def _get_embed_layer(self):
         if hasattr(self.llm, "get_input_embeddings"):
@@ -210,7 +227,6 @@ class MultimodalACSAModel(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Encode a review as static embeddings or contextual Qwen states."""
         if self.text_encoder_mode == "embedding":
             return self._embed_tokens(input_ids)
         outputs = self.llm(
@@ -221,24 +237,26 @@ class MultimodalACSAModel(nn.Module):
         return outputs.last_hidden_state
 
     def _get_img_mask(self, explicit_mask: torch.Tensor = None) -> torch.Tensor:
-        """Return [B, M] mask: 1 for real images, 0 for padded.
-        Uses explicit mask from dataset when available."""
-        return explicit_mask  # [B, M]
+        return explicit_mask
 
     def _compress_patch_tokens(
         self, patch_tokens: torch.Tensor, max_tokens: int
     ) -> torch.Tensor:
-        """
-        patch_tokens: [B, M, P, D_h]
-        Compress P patch tokens per image to max_tokens using adaptive pooling.
-        """
+        """Preserve 2D spatial layout (e.g. 27x27 -> 6x6 = 36) when patch grid is square."""
         B, M, P, D = patch_tokens.shape
         if P <= max_tokens:
             return patch_tokens
-        x = patch_tokens.reshape(B * M, P, D).transpose(1, 2)  # [BM, D, P]
+
+        side = math.isqrt(P)
+        grid = math.isqrt(max_tokens)
+        if side * side == P and grid * grid == max_tokens:
+            x = patch_tokens.reshape(B * M, side, side, D).permute(0, 3, 1, 2)
+            x = F.adaptive_avg_pool2d(x, (grid, grid))
+            return x.permute(0, 2, 3, 1).reshape(B, M, max_tokens, D)
+
+        x = patch_tokens.reshape(B * M, P, D).transpose(1, 2)
         x = F.adaptive_avg_pool1d(x, max_tokens)
-        x = x.transpose(1, 2).reshape(B, M, max_tokens, D)
-        return x
+        return x.transpose(1, 2).reshape(B, M, max_tokens, D)
 
     def _get_targets(
         self,
@@ -252,8 +270,6 @@ class MultimodalACSAModel(nn.Module):
                 targets[b, asp_idx] = label
         return targets
 
-    # ── Forward ─────────────────────────────────────────────────────────────────
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -263,11 +279,12 @@ class MultimodalACSAModel(nn.Module):
         aspect_labels: List[Dict[int, int]],
         image_mask: torch.Tensor = None,
         raw_images: List[List[Any]] = None,
+        image_aspect_labels: Optional[torch.Tensor] = None,
+        image_aspect_valid: Optional[torch.Tensor] = None,
     ) -> Dict[str, Any]:
         B = input_ids.size(0)
         device = input_ids.device
 
-        # ── Step 1: Encode each active modality once ────────────────────────
         H_txt = None
         H_img_sum = None
         H_patch_flat = None
@@ -275,48 +292,52 @@ class MultimodalACSAModel(nn.Module):
         img_mask = None
         patch_mask_flat = None
         roi_mask = None
+        img_summaries = None
 
         if "text" in self.active_modalities:
             H_txt = self._encode_text(input_ids, attention_mask)
 
         if self.active_modalities.intersection({"image", "patch"}):
-            # Full-image SigLIP is only required for image summaries or patches.
-            patch_feats, img_summaries = self.siglip(pixel_values)
             img_mask = self._get_img_mask(explicit_mask=image_mask)
+            patch_feats, img_summaries = self.siglip(pixel_values, image_mask=img_mask)
 
             if "image" in self.active_modalities:
-                H_img_sum = self.img_sum_projector(img_summaries)
+                H_img_sum = self.img_sum_drop(self.img_sum_projector(img_summaries))
 
             if "patch" in self.active_modalities:
-                H_patch = self.mlp_projector(patch_feats)
                 H_patch = self._compress_patch_tokens(
-                    H_patch, MAX_PATCH_TOKENS_PER_IMAGE
+                    patch_feats, MAX_PATCH_TOKENS_PER_IMAGE
                 )
+                H_patch = self.mlp_projector(H_patch)
                 H_patch_flat = H_patch.flatten(1, 2)
-                patch_mask_flat = (
-                    img_mask.unsqueeze(-1)
-                    .expand(-1, -1, H_patch.size(2))
-                    .reshape(B, -1)
-                )
+                if img_mask is not None:
+                    patch_mask_flat = (
+                        img_mask.unsqueeze(-1)
+                        .expand(-1, -1, H_patch.size(2))
+                        .reshape(B, -1)
+                    )
 
         if "roi" in self.active_modalities:
-            roi_seq = self.siglip.encode_roi(pixel_values, roi_data, raw_images)
-            H_roi_flat = self.roi_projector(roi_seq).flatten(1, 2)
-            # Calculate the mask before the biased ROI projector.
-            roi_mask = (roi_seq.sum(dim=-1) != 0).float().flatten(1, 2)
+            roi_seq, roi_mask_3d, roi_label_ids = self.siglip.encode_roi_batched(
+                pixel_values=pixel_values,
+                roi_data=roi_data,
+                raw_images=raw_images,
+                image_mask=image_mask,
+                img_summaries=img_summaries,
+                max_rois_per_image=MAX_ROI_TOKENS_PER_IMAGE,
+            )
+            H_roi_flat = self.roi_projector(roi_seq, roi_label_ids=roi_label_ids).flatten(1, 2)
+            roi_mask = roi_mask_3d.flatten(1, 2)
 
-        # Targets
-        targets = self._get_targets(B, aspect_labels, device)  # [B, 6]
+        targets = self._get_targets(B, aspect_labels, device)
 
-        # ── Step 2: Aspect loop ─────────────────────────────────────────────
         all_logits = []
         all_presence_logits = []
-        all_queries = self.aspect_queries.all_queries()  # [6, D_h]
+        all_queries = self.aspect_queries.all_queries()
 
         for a in range(self.num_aspects):
-            q_a = all_queries[a].unsqueeze(0).expand(B, -1)  # [B, D_h]
+            q_a = all_queries[a].unsqueeze(0).expand(B, -1)
 
-            # Retrieve only evidence from active modalities.
             evidence = {}
             h_txt_a = torch.zeros_like(q_a)
             h_img_combined = torch.zeros_like(q_a)
@@ -343,13 +364,11 @@ class MultimodalACSAModel(nn.Module):
                 h_roi_a, _ = self.roi_retriever(q_a, H_roi_flat, roi_mask)
                 evidence["roi"] = h_roi_a
 
-            h_fuse_a = self.gated_fusion(evidence)  # [B, D_h]
+            h_fuse_a = self.gated_fusion(evidence)
 
-            # Auxiliary presence logits
-            presence_logits_a = self.presence_head(h_fuse_a).squeeze(-1)  # [B]
+            presence_logits_a = self.presence_head(h_fuse_a).squeeze(-1)
             all_presence_logits.append(presence_logits_a)
 
-            # Build 5-token sequence
             seq_a, mask_a, pos_a = build_aspect_sequence(
                 asp=q_a,
                 txt_evi=h_txt_a,
@@ -360,7 +379,6 @@ class MultimodalACSAModel(nn.Module):
                 active_evidence=set(self.active_modalities),
             )
 
-            # Shared LLM decoder
             out_a = self.llm(
                 inputs_embeds=seq_a,
                 attention_mask=mask_a,
@@ -369,35 +387,68 @@ class MultimodalACSAModel(nn.Module):
             )
             h_last = out_a.last_hidden_state
 
-            # Take last token (FUSE_a position)
-            h_cls = h_last[:, -1, :]  # [B, D_h]
-            logits_a = self.head(h_cls)  # [B, 4]
+            h_cls = h_last[:, -1, :]
+            logits_a = self.head(h_cls)
             all_logits.append(logits_a)
 
-        logits = torch.stack(all_logits, dim=1)  # [B, 6, 4]
-        presence_logits = torch.stack(all_presence_logits, dim=1)  # [B, 6]
+        logits = torch.stack(all_logits, dim=1)
+        presence_logits = torch.stack(all_presence_logits, dim=1)
 
-        # ── Loss ─────────────────────────────────────────────────────────────
         flattened_logits = logits.reshape(B * self.num_aspects, -1)
         flattened_targets = targets.reshape(-1)
+        label_smoothing = float(self.loss_config.get("label_smoothing", 0.0))
+
         if self.loss_config["type"] == "focal":
             classification_loss = focal_cross_entropy(
-                flattened_logits,
+                flattened_logits.float(),
                 flattened_targets,
                 gamma=self.loss_config["gamma"],
                 alpha=self.loss_config["alpha"],
+                label_smoothing=label_smoothing,
             )
         else:
-            classification_loss = F.cross_entropy(flattened_logits, flattened_targets)
+            classification_loss = F.cross_entropy(
+                flattened_logits.float(),
+                flattened_targets,
+                label_smoothing=label_smoothing,
+            )
 
-        # Auxiliary presence loss: presence = 1 if class != Irrelative (0)
-        presence_labels = (targets > 0).float()  # [B, 6]
+        # Auxiliary 1: Aspect presence loss (Irrelative vs Active)
+        presence_labels = (targets > 0).float()
         aux_loss = F.binary_cross_entropy_with_logits(
-            presence_logits.reshape(-1),
+            presence_logits.float().reshape(-1),
             presence_labels.reshape(-1),
         )
 
-        total_loss = classification_loss + self.loss_config["aux_loss_weight"] * aux_loss
+        # Auxiliary 2: Per-image multi-label aspect prediction (from ViMACSA label_each_img)
+        img_aspect_loss = classification_loss.new_zeros(())
+        img_aspect_weight = float(
+            self.loss_config.get("img_aspect_loss_weight", IMG_ASPECT_LOSS_WEIGHT)
+        )
+        if (
+            img_aspect_weight > 0
+            and img_summaries is not None
+            and hasattr(self, "img_aspect_head")
+            and image_aspect_labels is not None
+            and image_aspect_valid is not None
+        ):
+            M_cur = img_summaries.size(1)
+            valid_slots = image_aspect_valid[:, :M_cur].to(device=device, dtype=torch.bool)
+            if valid_slots.any():
+                img_asp_logits = self.img_aspect_head(img_summaries)  # [B, M, 6]
+                img_asp_targets = image_aspect_labels[:, :M_cur].to(
+                    device=device, dtype=torch.float32
+                )
+                img_aspect_loss = F.binary_cross_entropy_with_logits(
+                    img_asp_logits[valid_slots].float(),
+                    img_asp_targets[valid_slots],
+                )
+
+        total_loss = (
+            classification_loss
+            + self.loss_config["aux_loss_weight"] * aux_loss
+            + img_aspect_weight * img_aspect_loss
+        )
 
         return {
             "logits": flattened_logits,
@@ -406,6 +457,7 @@ class MultimodalACSAModel(nn.Module):
             "classification_loss": classification_loss,
             "ce_loss": classification_loss,
             "aux_loss": aux_loss,
+            "img_aspect_loss": img_aspect_loss,
         }
 
     def inference(
@@ -418,7 +470,6 @@ class MultimodalACSAModel(nn.Module):
         image_mask: torch.Tensor = None,
         raw_images: List[List[Any]] = None,
     ) -> torch.Tensor:
-        """Inference mode — no gradient tracking."""
         with torch.no_grad():
             return self.forward(
                 input_ids=input_ids,
@@ -442,11 +493,19 @@ class MultimodalACSAModel(nn.Module):
     def get_trainable_params(self) -> dict:
         total = sum(p.numel() for p in self.parameters() if p.requires_grad)
         lora_params = sum(
-            p.numel() for name, p in self.named_parameters()
+            p.numel()
+            for name, p in self.named_parameters()
             if ("lora_A" in name or "lora_B" in name) and p.requires_grad
         )
-        other_params = sum(
-            p.numel() for name, p in self.named_parameters()
-            if "lora_A" not in name and "lora_B" not in name and p.requires_grad
+        vision_params = sum(
+            p.numel()
+            for name, p in self.named_parameters()
+            if name.startswith("siglip.") and p.requires_grad
         )
-        return {"total": total, "lora": lora_params, "other": other_params}
+        other_params = total - lora_params - vision_params
+        return {
+            "total": total,
+            "lora": lora_params,
+            "vision": vision_params,
+            "other": other_params,
+        }

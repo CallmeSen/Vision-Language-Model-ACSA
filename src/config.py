@@ -1,41 +1,59 @@
-from dataclasses import dataclass
-
-
 ASPECT_LABELS = ["Facilities", "Public_area", "Location", "Food", "Room", "Service"]
 NUM_ASPECTS = len(ASPECT_LABELS)
 
+ROI_LABEL_TO_ASPECT_IDX = {
+    "facilities": 0,
+    "public_area": 1,
+    "location": 2,
+    "food": 3,
+    "room": 4,
+    "service": 5,
+}
+NUM_ROI_LABEL_TYPES = NUM_ASPECTS + 1
+
 LLM_NAME = "Qwen/Qwen3-4B-Instruct-2507"
-VIT_NAME = "google/siglip2-so400m-patch16-256"
+VIT_NAME = "google/siglip2-so400m-patch14-384"
 
 LLM_HIDDEN = 2560
 VIT_HIDDEN = 1152
 
 MAX_IMAGES = 7
-IMAGE_SIZE = 256
+IMAGE_SIZE = 384
 MAX_TEXT_LEN = 256
 
-MAX_PATCH_TOKENS_PER_IMAGE = 32
+PATCH_GRID_SIZE = 6
+MAX_PATCH_TOKENS_PER_IMAGE = PATCH_GRID_SIZE * PATCH_GRID_SIZE  # 36 (6x6 2D grid from 27x27)
 MAX_ROI_TOKENS_PER_IMAGE = 4
+
+VISION_UNFREEZE_LAYERS = 2
 
 LORA_R = 32
 LORA_ALPHA = 32
+LORA_DROPOUT = 0.1
 LORA_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj"]
 
 TEXT_RETRIEVER_HEADS = 8
 IMG_RETRIEVER_HEADS = 4
 ROI_RETRIEVER_HEADS = 4
 PATCH_RETRIEVER_HEADS = 4
-FUSION_GATE_HIDDEN_MULT = 3  # hidden = d_h * 3
+FUSION_GATE_HIDDEN_MULT = 3
+
+DROPOUT = 0.2
 
 LR_LORA = 2e-5
 LR_OTHER = 3e-5
-WEIGHT_DECAY = 0.01
+LR_VISION = 1e-5
+WEIGHT_DECAY = 0.05
 WARMUP_RATIO = 0.1
 
 LOSS_TYPE = "focal"
 FOCAL_GAMMA = 1.0
 FOCAL_ALPHA = "auto"
+LABEL_SMOOTHING = 0.05
 AUX_LOSS_WEIGHT = 0.1
+IMG_ASPECT_LOSS_WEIGHT = 0.2
+
+EMA_DECAY = 0.995
 
 BATCH_SIZE = 8
 GRADIENT_ACCUMULATION = 2

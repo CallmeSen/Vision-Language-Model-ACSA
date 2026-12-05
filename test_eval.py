@@ -20,6 +20,7 @@ from src.config import (
     BATCH_SIZE, MAX_TEXT_LEN, DATA_DIR, OUTPUT_DIR,
 )
 from src.aspect_model import MultimodalACSAModel
+from src.calibration import apply_logit_calibration
 from src.data import MultimodalSentimentDataset, collate_fn
 
 
@@ -34,6 +35,8 @@ def parse_args():
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--use_lora", action="store_true", default=True)
     parser.add_argument("--no_lora", dest="use_lora", action="store_false")
+    parser.add_argument("--calibrate", action="store_true", default=True)
+    parser.add_argument("--no_calibrate", dest="calibrate", action="store_false")
     parser.add_argument(
         "--text_encoder_mode",
         choices=("embedding", "contextual"),
@@ -190,6 +193,8 @@ def main():
         loss_config=checkpoint_state.get("loss_config"),
         modalities=modality_config["enabled"],
         text_encoder_mode=text_encoder_mode,
+        vision_unfreeze_layers=int(checkpoint_state.get("vision_unfreeze_layers", 2)),
+        dropout=float(checkpoint_state.get("dropout", 0.2)),
     )
     model.to(device)
     load_model_weights(model, str(ckpt_path), device=str(device))
@@ -204,6 +209,7 @@ def main():
         split="test",
         data_dir=args.data_dir,
         load_roi="roi" in modality_config["enabled"],
+        augment=False,
     )
     test_loader = DataLoader(
         test_dataset,
